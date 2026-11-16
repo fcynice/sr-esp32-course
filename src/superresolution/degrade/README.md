@@ -19,7 +19,7 @@ src/superresolution/degrade/
 ├── __init__.py   # 版本注册、degrade_image、代码指纹
 ├── ops.py        # 底层算子（随版本冻结）
 ├── v1.py         # v1 配方（已冻结）
-├── v2.py         # v2 配方：削弱 bloom / ghosting，修复高光黑圈
+├── v2.py         # v2 配方：削弱 bloom / ghosting
 ├── stats.py      # 模拟图 / 参考图统计
 ├── cli.py        # LR 数据集生成 CLI
 └── __main__.py   # python -m superresolution.degrade
@@ -29,6 +29,10 @@ src/superresolution/degrade/
 |---|---|---|
 | `v1` | 初始审核版本，保留完整 bloom / ghosting | `555a9e08e8de9a57cc49b50564ddc8211cc8bff72bf972318b4150190c05ee9a` |
 | `v2` | 默认版本；`overexposed` bloom 从 `0.15–0.55` 降到 `0–0.08`，ghosting 强度/位移/拖影减弱 | `4bee71cbf19db7a48ddc28232d096c311833a29962684187afbc0b78ceb4f28c` |
+
+> v2 的定位是“削弱 bloom / ghosting”，不再声称“修复高光黑圈”。
+> 当前测试表明：v2 下黑圈仍然存在，贡献不只来自 bloom，详见
+> [当前验证](#当前验证v2-的黑圈与训练问题)。
 
 版本冻结规则：
 
@@ -78,8 +82,82 @@ src/superresolution/degrade/
 | 残影/拖影 | ghosting 强度/位移较大 | 强度、位移、拖影均减弱 |
 | 高光 | 容易过曝成块 | 用更柔和的 highlight knee |
 
-> 结论来自人工审查：v1 训练时模型会尝试“反演” bloom，导致高光周围出现黑圈；
+> 原结论（人工审查）：v1 训练时模型会尝试“反演” bloom，导致高光周围出现黑圈；
 v2 削弱 bloom 后该现象消失。
+>
+> **该结论已被后续实验修正**：v2 的 res08 在受控亮盘、`day_soft` profile 和真实
+> ESP32 高光上仍会出现暗环；bloom 只是贡献之一，不是全部原因。
+
+### 当前验证：v2 的黑圈与训练问题
+
+以下为当前仓库状态（2026-11）的复现实验。模型均为 EDSR 128/32、patch 192、
+batch 16、L1、从 `res05` 初始化。
+
+**1) 按 profile 的验证 PSNR（res08 vs bicubic，DIV2K valid 各 8 张）**
+
+| profile | bicubic | res08 | 提升 |
+|---|---:|---:|---:|
+| `day_soft`（最轻） | 20.55 | 20.25 | **-0.30** |
+| `motion_blur` | 18.38 | 20.27 | +1.88 |
+| `overexposed` | 17.37 | 19.27 | +1.90 |
+| `jpeg_hard` | 19.35 | 21.48 | +2.13 |
+| `defocus` | 16.64 | 20.48 | +3.84 |
+| `green_indoor` | 14.48 | 19.05 | +4.57 |
+| `ghosting` | 15.03 | 19.67 | +4.63 |
+| `lowlight_noise` | 13.48 | 18.64 | +5.15 |
+| `mixed_hard` | 12.22 | 18.28 | +6.06 |
+
+- 最轻的 `day_soft` 反而比 bicubic 差；`overexposed` 提升很小；
+- 重退化 profile 提升 +1.9~+6.1 dB。
+- 说明模型在干净/轻退化输入上“过度修正”，在高光裁切上失败。
+
+**2) 受控亮盘（0.42 灰底 + 软边亮盘，半径方向亮度）**
+
+| 输出 | 背景 | 亮盘核心 | 交界最低点 |
+|---|---:|---:|---:|
+| HR | 0.42 | 1.00 | 0.420 |
+| bicubic | 0.42 | 1.00 | 0.401（轻微振铃） |
+| `res05`（bicubic/unknown） | 0.42 | 1.00 | 0.420 |
+| `res07`（v1） | **0.35** | 0.96 | **0.286（暗环）** |
+| `res08`（v2） | **0.33** | 0.92 | **0.280（暗环）** |
+
+- 干净输入上，v1/v2 模型都会把背景整体压暗，并在亮盘边缘制造暗环；
+- v2 没有消除黑圈；
+- `res05` 没有该现象。
+
+**3) 亮盘先过 v2 退化再送模型**
+
+| profile | bicubic PSNR | res08 PSNR | 现象 |
+|---|---:|---:|---|
+| `day_soft` | **27.21** | **21.79** | 背景 0.39→0.32，暗环，明显过修正 |
+| `overexposed` | 18.97 | **10.33** | 高光裁切后严重失败 |
+| `mixed_hard` | 17.44 | 16.71 | 整体提亮，比 bicubic 差 |
+| `green_indoor` | 17.69 | 19.18 | 正常提升 |
+| `jpeg_hard` | 21.35 | 27.57 | 正常提升 |
+
+→ 轻退化和高光裁切是薄弱环节，不是“退化越重越差”。
+
+**4) 真实 ESP32 采集图**
+
+- 在小面积高光（窗口/灯）处，res07/res08 输出亮区外可见暗环；
+- 亮核变灰，周围偏绿/紫；
+- LR nearest / bicubic 没有同样暗环。
+
+**5) 当前证据指向的原因（按贡献排序）**
+
+1. **LR 与 HR 光度/色调不一致**：exposure / gamma / contrast / black_lift /
+   white balance / saturation / highlight_knee 只作用于 LR，HR 仍是干净 DIV2K。
+   模型被迫盲反演色调；L1 的最优解是条件中位数，天然偏暗、压高光。
+2. **高光裁切**：`overexposed` 的 exposure 可达 1.48，knee 0.86–0.97，再 `clip01`；
+   部分图 `clip_high` 高达 0.62。信息已丢失，模型无法恢复，边缘出现暗环。
+3. **随机 blur + L1**：lens_blur / defocus / motion 是随机且不可逆的，模型只能学
+   平均反卷积/锐化；负旁瓣在高对比边缘产生振铃。
+4. **低质量 JPEG 振铃**：`jpeg_hard` 质量 34–55，亮边本身有暗色振铃，模型会放大。
+5. **没有退化条件**：模型不知道当前输入被退化到什么程度，`day_soft` 被当成重退化
+   修正，就会过冲。
+
+> EDSR-lite 的容量不是首要问题：重退化 profile 仍有 +2~+6 dB 提升，
+> 单改 `--channels` / `--n-blocks` 不会消除这个偏置。
 
 ## 退化管线
 
@@ -245,19 +323,38 @@ python -m superresolution.train \
 
 - 当前 v1 数据已迁移到 `LR_esp32_v1/X4/v0`；`--lr-type esp32_v1` 可继续使用。
 - 预生成 LR 后，训练数据是固定的；多 variant 提供随机性。
-- v2 主要修复 v1 训练中高光周围出现的黑圈：黑圈来自模型对 `bloom` 的反演，
-  不是原图问题。
+- v2 削弱了 bloom/ghosting，但**没有消除**高光暗环；当前测试见
+  [当前验证](#当前验证v2-的黑圈与训练问题)。
+- 暗环不是原图问题，也不只是 bloom：LR/HR 光度不一致、高光裁切、随机模糊 + L1
+  都会贡献。
+- 历史的人工审查可视化服务仍在 `servers/degrade_review_server/`；当前生成器不再
+  产生新的 review session。该服务依赖本地的 `data/esp32_camera/data01` 和
+  `data/esp32_degrade_review/`，fresh clone 后列表为空是正常的。
 - LR 退化很重，PSNR 不能与 bicubic / unknown 的绝对值直接比较；应与
   “退化 LR 直接 bicubic 放大”的基线对比。
 
-实测（X4，232 张验证图）：
+实测（X4，232 张验证图，整体平均）：
 
 | LR 类型 | bicubic 基线 | EDSR | 提升 |
 |---|---:|---:|---:|
 | `esp32_v1` | 15.79 dB | 19.46 dB（res07） | +3.67 dB |
 | `esp32_v2` | 15.90 dB | **19.56 dB**（res08） | +3.66 dB |
 
+> 上表是整体平均，掩盖了 profile 差异：`day_soft` 上 res08 低于 bicubic，
+> `overexposed` 提升很小。分 profile 结果见「当前验证」。
+
 完整结果见 [`docs/RESULTS.md`](../../../docs/RESULTS.md)。
-- 历史的人工审查可视化服务仍在 `servers/degrade_review_server/`；当前生成器不再
-  产生新的 review session。该服务依赖本地的 `data/esp32_camera/data01` 和
-  `data/esp32_degrade_review/`，fresh clone 后列表为空是正常的。
+
+### 待讨论：v3
+
+v3 尚未实现，方案待讨论后确定。目标保持不变：**LR 要接近真实 ESP32 的画质/像素**，
+同时让训练目标变得可学习。当前已知约束：
+
+- 保留 v1/v2 的真实感来源（曝光、白平衡、绿偏、低饱和、软焦、噪声、JPEG、暗角、
+  高光裁切等）。
+- 需要解决 LR 与 HR 目标的光度/裁切不一致，避免模型盲反演色调而压暗背景/产生暗环。
+- 高光裁切是真实 ESP32 特征；如果保留，HR 目标也应保持同样的高光状态，或对不可恢复
+  高光做 loss mask。
+- 随机 blur 与 L1 会诱发锐化振铃；需要考虑 loss/正则或退化强度。
+- 评估需要按 profile 看，并加入真实 ESP32 高光的定性回归。
+- v3 的具体方案（目标对齐方式、哪些算子作用到 HR、是否加条件、loss 改动）待讨论。

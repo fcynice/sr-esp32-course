@@ -206,7 +206,7 @@ ESP32 摄像头的 LR 不是简单的 bicubic 下采样，而是低照度、绿�
 | 版本 | 说明 | 指纹（SHA-256 前缀） |
 |---|---|---|
 | `v1` | 初始审核版本，保留完整 bloom / ghosting | `555a9e08…` |
-| `v2` | 默认；削弱 bloom / ghosting，修复高光黑圈 | `4bee71cb…` |
+| `v2` | 默认；削弱 bloom / ghosting（**未消除**高光暗环，见 degrade README） | `4bee71cb…` |
 
 `v1.py`、`v2.py`、`ops.py` 审核后冻结；调参必须新增 `v3.py` 并在 `__init__.py`
 注册。manifest 和训练 `run_info.json` 都会记录指纹，旧数据可追溯。
