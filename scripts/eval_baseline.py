@@ -29,9 +29,19 @@ from superresolution.dataset import lr_type_of
 from superresolution.train import build_datasets, psnr
 
 
-def evaluate(data_root: str, scale: int, lr_type: str, seed: int, device: str, limit: int):
-    args = SimpleNamespace(data_root=data_root, scale=scale, lr_type=lr_type, seed=seed)
-    _, val_pairs = build_datasets(args)
+def evaluate(
+    data_root: str,
+    scale: int,
+    lr_type: str,
+    seed: int,
+    device: str,
+    limit: int,
+    variant: str = "",
+):
+    args = SimpleNamespace(
+        data_root=data_root, scale=scale, lr_type=lr_type, seed=seed, variant=variant
+    )
+    _, val_pairs, _ = build_datasets(args)
     if limit > 0:
         val_pairs = val_pairs[:limit]
 
@@ -79,13 +89,26 @@ def main() -> None:
     p.add_argument(
         "--lr-type",
         default="both",
-        help="bicubic / unknown / both / esp32_v1 / esp32_v2 (same as train.py)",
+        help="bicubic / unknown / both / esp32_v1 / esp32_v2 / esp32_v3 (same as train.py)",
     )
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--variant",
+        default="",
+        help="esp32_v3 variant subset for evaluation, e.g. v2 (default: first/v0)",
+    )
     p.add_argument("--device", default="cuda")
     p.add_argument("--limit", type=int, default=0, help="debug: only use the first N pairs")
     args = p.parse_args()
-    evaluate(args.data_root, args.scale, args.lr_type, args.seed, args.device, args.limit)
+    evaluate(
+        args.data_root,
+        args.scale,
+        args.lr_type,
+        args.seed,
+        args.device,
+        args.limit,
+        args.variant,
+    )
 
 
 if __name__ == "__main__":

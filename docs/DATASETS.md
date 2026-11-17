@@ -17,7 +17,9 @@ GitHub 的合理仓库体积，也不符合 DIV2K / Flickr2K 的再分发约定�
 | DIV2K + Flickr2K 压缩包 | 下载缓存 | ~3.1 GB | 否 |
 | ESP32 v1 LR | 3550 张（1 个变体） | ~718 MB | 否 |
 | ESP32 v2 LR | 7100 张（2 个变体） | ~1.5 GB | 否 |
-| v1/v2 manifest + summary | 版本、指纹、数量、统计 | ~100 KB | **是**（`docs/manifests/`） |
+| ESP32 v3 LR | 10650 张（3 个变体） | ~2.4 GB | 否 |
+| ESP32 v3 HR target | 10650 张（与 LR 配对） | ~20 GB | 否 |
+| v1/v2/v3 manifest + summary | 版本、指纹、数量、统计 | ~130 KB | **是**（`docs/manifests/`） |
 
 训练默认同时读取 DIV2K 和 Flickr2K；只准备 DIV2K 会在 `Flickr2K/Flickr2K_HR`
 处报 `FileNotFoundError`。如果只想快速跑通，先用 `scripts/smoke_test.py`
@@ -111,6 +113,11 @@ find data/Flickr2K/Flickr2K_LR_bicubic/X4 -maxdepth 1 -type f | wc -l  # 2650
 .venv/bin/python -m superresolution.degrade \
   --version v2 --variants 2 --scale 4 --seed 42
 
+# v3：配对 HR 目标 + 同内容 3 档强度；输出约 22 GB
+.venv/bin/python -m superresolution.degrade \
+  --version v3 --variants 3 --variant-mode severity \
+  --severity-schedule 0.5,0.75,1.0 --workers 8
+
 # v1 历史单变体
 .venv/bin/python -m superresolution.degrade \
   --version v1 --variants 1 --scale 4 --seed 42
@@ -123,6 +130,14 @@ data/DIV2K/DIV2K_train_LR_esp32_v2/X4/v0/  (v1/ 同理)
 data/DIV2K/DIV2K_valid_LR_esp32_v2/X4/v0/  (v1/ 同理)
 data/Flickr2K/Flickr2K_LR_esp32_v2/X4/v0/  (v1/ 同理)
 # v1 只有 v0
+
+# v3：每个 LR 都有一个配对的 HR 目标
+data/DIV2K/DIV2K_train_LR_esp32_v3/X4/v0..v2/
+data/DIV2K/DIV2K_train_HR_esp32_v3/X4/v0..v2/
+data/DIV2K/DIV2K_valid_LR_esp32_v3/X4/v0..v2/
+data/DIV2K/DIV2K_valid_HR_esp32_v3/X4/v0..v2/
+data/Flickr2K/Flickr2K_LR_esp32_v3/X4/v0..v2/
+data/Flickr2K/Flickr2K_HR_esp32_v3/X4/v0..v2/
 ```
 
 数量与大小：
@@ -131,18 +146,23 @@ data/Flickr2K/Flickr2K_LR_esp32_v2/X4/v0/  (v1/ 同理)
 |---|---|---:|---:|
 | v1 | 1 | 3,550 | ~718 MB |
 | v2 | 2 | 7,100 | ~1.5 GB |
+| v3 | 3 | 10,650 LR + 10,650 HR | ~22 GB |
 
-`docs/manifests/v1/` 和 `docs/manifests/v2/` 里提交了 `manifest.json` 和 `summary.json`：
+`docs/manifests/v1/`、`v2/`、`v3/` 里提交了 `manifest.json` 和 `summary.json`：
 
 - `manifest.json`：版本、代码指纹、seed、severity、各 split 数量、输出目录；
 - `summary.json`：按 profile / split 汇总的亮度、绿偏、饱和度、噪声等统计。
+- v3 额外记录 `paired`、`variant_mode`、`severity_schedule`、`hr_format`，
+  以及每个 split 的 `hr_target_root`。
 
-完整的 `manifest.jsonl`（逐文件 profile/seed/spec，v2 约 11 MB）未提交；只要
-版本、seed、variants 相同，就可以重新生成同样的文件。核验代码指纹：
+完整的 `manifest.jsonl`（逐文件 profile/seed/spec，v2 约 11 MB、v3 更大）未提交；
+只要版本、seed、variants 相同，就可以重新生成同样的文件。核验代码指纹：
 
 ```bash
 .venv/bin/python -c "from superresolution.degrade import fingerprint; print(fingerprint('v2'))"
 # 4bee71cbf19db7a48ddc28232d096c311833a29962684187afbc0b78ceb4f28c
+.venv/bin/python -c "from superresolution.degrade import fingerprint; print(fingerprint('v3'))"
+# 9cf0ce7bd54f1c351895c53320d9091555507277e8429d9c06fb693cd5a1faa4
 ```
 
 更多规则见 [`src/superresolution/degrade/README.md`](../src/superresolution/degrade/README.md)。

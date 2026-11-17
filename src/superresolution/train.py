@@ -26,11 +26,15 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from .dataset import (
+    SRTrainDataset,
     SRMixTrainDataset,
     SRValDataset,
     collect_hr_items,
+    collect_paired_items,
     lr_type_of,
 )
+from .degrade import fingerprint as degrade_fingerprint
+from .degrade import get_version as get_degrade_version
 from .degrade import list_versions as list_degrade_versions
 from .model import build_model, model_kwargs_for
 
@@ -48,6 +52,37 @@ VAL_SOURCES = [
 
 # Pre-generated ESP32 LR types are versioned: esp32_v1, esp32_v2, ...
 ESP32_LR_TYPES = tuple(f"esp32_{v}" for v in list_degrade_versions())
+# Pair-aware versions (currently v3) also provide a tone-matched HR target.
+ESP32_PAIRED_LR_TYPES = tuple(
+    f"esp32_{v}"
+    for v in list_degrade_versions()
+    if hasattr(get_degrade_version(v), "run_pair")
+)
+
+# Paired degradation sources: (HR dir, LR dir template, HR-target dir template,
+# validation fraction).  The HR target has the same tone/clipping as the LR.
+PAIRED_TRAIN_SOURCES = [
+    (
+        "DIV2K/DIV2K_train_HR",
+        "DIV2K/DIV2K_train_LR_{lr_type}/X{scale}",
+        "DIV2K/DIV2K_train_HR_{lr_type}/X{scale}",
+        0.0,
+    ),
+    (
+        "Flickr2K/Flickr2K_HR",
+        "Flickr2K/Flickr2K_LR_{lr_type}/X{scale}",
+        "Flickr2K/Flickr2K_HR_{lr_type}/X{scale}",
+        0.05,
+    ),
+]
+PAIRED_VAL_SOURCES = [
+    (
+        "DIV2K/DIV2K_valid_HR",
+        "DIV2K/DIV2K_valid_LR_{lr_type}/X{scale}",
+        "DIV2K/DIV2K_valid_HR_{lr_type}/X{scale}",
+        1.0,
+    ),
+]
 
 
 def _fmt(path: str, scale: int, lr_type: str) -> str:
@@ -57,6 +92,12 @@ def _fmt(path: str, scale: int, lr_type: str) -> str:
 def requested_types(lr_type: str) -> tuple[str, ...]:
     """LR variants available for a run; ``both`` means bicubic + unknown."""
     return ("bicubic", "unknown") if lr_type == "both" else (lr_type,)
+
+
+def _variant_filter(args: argparse.Namespace) -> tuple[str, ...] | None:
+    raw = getattr(args, "variant", "") or ""
+    values = tuple(x.strip() for x in raw.split(",") if x.strip())
+    return values or None
 
 
 # Run directories are named ``res{index:02d}`` (e.g. ``res01``), assigned in
@@ -78,8 +119,12 @@ def next_run_index(output_dir: str | Path) -> int:
 
 
 def build_datasets(args: argparse.Namespace):
+    if args.lr_type in ESP32_PAIRED_LR_TYPES:
+        return _build_paired_datasets(args)
+
     root = Path(args.data_root)
     rng = random.Random(args.seed)
+    variants = _variant_filter(args)
 
     train_types = requested_types(args.lr_type)
     val_types = train_types
@@ -91,7 +136,9 @@ def build_datasets(args: argparse.Namespace):
     # Training sources (hold out a fraction of Flickr's HR images for validation).
     for hr_rel, lr_rel, val_frac in TRAIN_SOURCES:
         lr_dirs = {lt: root / _fmt(lr_rel, args.scale, lt) for lt in all_types}
-        items = collect_hr_items(root / hr_rel, lr_dirs, args.scale)
+        items = collect_hr_items(
+            root / hr_rel, lr_dirs, args.scale, variants=variants
+        )
         if not items:
             raise FileNotFoundError(
                 f"No HR/LR pairs found for {hr_rel} ({', '.join(all_types)})"
@@ -104,7 +151,9 @@ def build_datasets(args: argparse.Namespace):
     # Dedicated validation sources (DIV2K valid).
     for hr_rel, lr_rel, _ in VAL_SOURCES:
         lr_dirs = {lt: root / _fmt(lr_rel, args.scale, lt) for lt in all_types}
-        items = collect_hr_items(root / hr_rel, lr_dirs, args.scale)
+        items = collect_hr_items(
+            root / hr_rel, lr_dirs, args.scale, variants=variants
+        )
         if not items:
             raise FileNotFoundError(
                 f"No HR/LR pairs found for {hr_rel} ({', '.join(all_types)})"
@@ -120,7 +169,57 @@ def build_datasets(args: argparse.Namespace):
                     pairs.append((hr, lrs[lt][0]))
         return pairs
 
-    return train_groups, flatten(val_groups, val_types)
+    return train_groups, flatten(val_groups, val_types), False
+
+
+def _build_paired_datasets(args: argparse.Namespace):
+    """Build v3-style paired ``(HR target, LR)`` training/validation pairs."""
+    root = Path(args.data_root)
+    rng = random.Random(args.seed)
+    variants = _variant_filter(args)
+
+    train_pairs: list[tuple[Path, Path]] = []
+    val_pairs: list[tuple[Path, Path]] = []
+
+    for hr_rel, lr_rel, hr_target_rel, val_frac in PAIRED_TRAIN_SOURCES:
+        items = collect_paired_items(
+            root / hr_rel,
+            root / _fmt(lr_rel, args.scale, args.lr_type),
+            root / _fmt(hr_target_rel, args.scale, args.lr_type),
+            args.scale,
+            variants=variants,
+        )
+        if not items:
+            raise FileNotFoundError(
+                f"No paired HR-target/LR items found for {hr_rel} "
+                f"({args.lr_type})"
+            )
+        rng.shuffle(items)
+        n_val = int(len(items) * val_frac)
+        for _, pairs in items[:n_val]:
+            if pairs:
+                val_pairs.append(pairs[0])
+        for _, pairs in items[n_val:]:
+            train_pairs.extend(pairs)
+
+    for hr_rel, lr_rel, hr_target_rel, _ in PAIRED_VAL_SOURCES:
+        items = collect_paired_items(
+            root / hr_rel,
+            root / _fmt(lr_rel, args.scale, args.lr_type),
+            root / _fmt(hr_target_rel, args.scale, args.lr_type),
+            args.scale,
+            variants=variants,
+        )
+        if not items:
+            raise FileNotFoundError(
+                f"No paired HR-target/LR items found for {hr_rel} "
+                f"({args.lr_type})"
+            )
+        for _, pairs in items:
+            if pairs:
+                val_pairs.append(pairs[0])
+
+    return train_pairs, val_pairs, True
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +334,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--mid1", type=int, default=64, help="ESPCN conv1 channels")
     p.add_argument("--mid2", type=int, default=32, help="ESPCN conv2 channels")
     p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument(
+        "--variant",
+        type=str,
+        default="",
+        help="comma-separated variant dirs (v0,v1); default all (curriculum: start with v0)",
+    )
     p.add_argument("--val-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-augment", action="store_true")
@@ -350,27 +455,39 @@ def main(argv=None) -> None:
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     use_amp = (not args.no_amp) and device.type == "cuda"
 
-    train_groups, val_pairs = build_datasets(args)
+    train_items, val_pairs, paired = build_datasets(args)
     if args.max_train_items > 0:
-        train_groups = train_groups[: args.max_train_items]
+        train_items = train_items[: args.max_train_items]
     if args.max_val_items > 0:
         val_pairs = val_pairs[: args.max_val_items]
 
-    repeats = len(requested_types(args.lr_type))
-    print(
-        f"lr type: {args.lr_type} | train HRs: {len(train_groups)} "
-        f"(x{repeats} = {len(train_groups) * repeats} samples) | "
-        f"val pairs: {len(val_pairs)}"
-    )
-
-    train_ds = SRMixTrainDataset(
-        train_groups,
-        scale=args.scale,
-        patch_size=args.patch_size,
-        augment=not args.no_augment,
-        seed=args.seed,
-        repeats=repeats,
-    )
+    if paired:
+        print(
+            f"lr type: {args.lr_type} | paired HR targets | "
+            f"train pairs: {len(train_items)} | val pairs: {len(val_pairs)}"
+        )
+        train_ds = SRTrainDataset(
+            train_items,
+            scale=args.scale,
+            patch_size=args.patch_size,
+            augment=not args.no_augment,
+            seed=args.seed,
+        )
+    else:
+        repeats = len(requested_types(args.lr_type))
+        print(
+            f"lr type: {args.lr_type} | train HRs: {len(train_items)} "
+            f"(x{repeats} = {len(train_items) * repeats} samples) | "
+            f"val pairs: {len(val_pairs)}"
+        )
+        train_ds = SRMixTrainDataset(
+            train_items,
+            scale=args.scale,
+            patch_size=args.patch_size,
+            augment=not args.no_augment,
+            seed=args.seed,
+            repeats=repeats,
+        )
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -431,6 +548,11 @@ def main(argv=None) -> None:
 
     # Output directory + config snapshot.
     now = datetime.now()
+    degrade_version = (
+        args.lr_type.split("_", 1)[1]
+        if args.lr_type.startswith("esp32_")
+        else None
+    )
     if run_dir is None:
         index = next_run_index(args.output_dir)
         run_dir = Path(args.output_dir) / f"res{index:02d}"
@@ -441,6 +563,13 @@ def main(argv=None) -> None:
                     "index": index,
                     "timestamp": now.isoformat(timespec="seconds"),
                     "lr_type": args.lr_type,
+                    "degrade_fingerprint": (
+                        degrade_fingerprint(degrade_version)
+                        if degrade_version
+                        else None
+                    ),
+                    "variant": getattr(args, "variant", ""),
+                    "paired": paired,
                     "scale": args.scale,
                     "model": args.model,
                     "model_kwargs": arch_kwargs,

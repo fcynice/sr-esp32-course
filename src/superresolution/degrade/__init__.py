@@ -26,11 +26,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import ops, v1, v2
+from . import ops, v1, v2, v3
 
 VERSIONS: dict[str, object] = {
     v1.VERSION: v1,
     v2.VERSION: v2,
+    v3.VERSION: v3,
 }
 
 DEFAULT_VERSION = "v2"
@@ -59,7 +60,10 @@ def fingerprint(version: str = DEFAULT_VERSION) -> str:
 
     module = get_version(version)
     digest = hashlib.sha256()
-    for raw in (getattr(module, "__file__", None), getattr(ops, "__file__", None)):
+    files = [getattr(module, "__file__", None), getattr(ops, "__file__", None)]
+    for dep in getattr(module, "DEPENDENCIES", ()):
+        files.append(getattr(dep, "__file__", None))
+    for raw in files:
         if not raw:
             continue
         path = Path(raw)
@@ -112,3 +116,34 @@ def degrade_image(
     spec["seed"] = int(seed)
     out = module.run(img, spec, rng, scale=scale)
     return out, spec
+
+
+def degrade_pair(
+    img: Image.Image,
+    *,
+    version: str = DEFAULT_VERSION,
+    seed: int = 0,
+    profile: str | None = None,
+    scale: int = 4,
+    severity: float = 1.0,
+) -> tuple[Image.Image, Image.Image, dict[str, object]]:
+    """Degrade an HR image into a photometrically consistent ``(HR, LR)`` pair.
+
+    Only versions that implement ``run_pair`` support this (currently ``v3``).
+    The returned HR is the tone/colour/clipping-matched training target; the LR
+    is its downscaled, capture-degraded counterpart.
+    """
+    module = get_version(version)
+    if not hasattr(module, "run_pair"):
+        raise ValueError(
+            f"degradation version {version} does not produce paired HR targets; "
+            "use degrade_image() for LR-only versions"
+        )
+    rng = np.random.default_rng(int(seed))
+    if profile is None:
+        profile = module.choose_profile(rng)
+    spec = module.sample_spec(profile, rng, severity)
+    spec["scale"] = int(scale)
+    spec["seed"] = int(seed)
+    hr, lr = module.run_pair(img, spec, rng, scale=scale)
+    return hr, lr, spec

@@ -157,10 +157,12 @@ for z in DIV2K_valid_HR.zip DIV2K_*_LR_*.zip; do unzip -q "$z"; done
 > 验证默认覆盖训练所用的全部 LR 类型（`both` 时同时报告 bicubic / unknown 的 PSNR），
 > 控制台会显示分项：`val_psnr=... (bicubic=..., unknown=...)`。
 >
-> 新增 `--lr-type esp32_v1` / `esp32_v2`：先用 `python -m superresolution.degrade`
+> 新增 `--lr-type esp32_v1` / `esp32_v2` / `esp32_v3`：先用 `python -m superresolution.degrade`
 > 生成带版本和 variant 的 LR（如 `DIV2K_train_LR_esp32_v2/X4/v0`），再像
 > `bicubic` / `unknown` 一样走原有对齐裁剪训练。数据划分仍为 DIV2K train +
-> Flickr2K 95% 训练、DIV2K valid + Flickr2K 5% 验证。详见
+> Flickr2K 95% 训练、DIV2K valid + Flickr2K 5% 验证。
+> `esp32_v3` 还会生成配对的 `*_HR_esp32_v3` 目标，训练使用 `(HR target, LR)` 对，
+> 避免 v1/v2 的色调不一致问题。详见
 > [degrade/README.md](src/superresolution/degrade/README.md)。
 
 ### bicubic vs unknown（实测参考）
@@ -207,8 +209,9 @@ ESP32 摄像头的 LR 不是简单的 bicubic 下采样，而是低照度、绿�
 |---|---|---|
 | `v1` | 初始审核版本，保留完整 bloom / ghosting | `555a9e08…` |
 | `v2` | 默认；削弱 bloom / ghosting（**未消除**高光暗环，见 degrade README） | `4bee71cb…` |
+| `v3` | **配对版本**：相机固有色调/裁切/bloom/暗角/色差作用于 HR 目标，LR 只加拍摄退化；3 档强度 | `9cf0ce7b…` |
 
-`v1.py`、`v2.py`、`ops.py` 审核后冻结；调参必须新增 `v3.py` 并在 `__init__.py`
+`v1.py`、`v2.py`、`v3.py`、`ops.py` 审核后冻结；后续调参新增 `v4.py` 并在 `__init__.py`
 注册。manifest 和训练 `run_info.json` 都会记录指纹，旧数据可追溯。
 
 ### 退化管线
@@ -221,7 +224,10 @@ resize → 色差 → 高斯模糊 / 失焦 / 运动模糊 → 残影 / 拖影 /
 
 覆盖 9 个 profile（按权重采样）：`green_indoor`、`lowlight_noise`、`motion_blur`、
 `ghosting`、`defocus`、`day_soft`、`overexposed`、`jpeg_hard`、`mixed_hard`。
-完整参数范围见 `v2.py` 的 `PROFILES`，或运行：
+完整参数范围见 `v2.py` / `v3.py` 的 `PROFILES`，或运行：
+
+> v1/v2 是“先降采样再加退化”；v3 改为配对：先在 HR 上施加相机固有效果，
+> 再降采样并只对 LR 加拍摄退化（失焦/运动/残影/噪声/JPEG）。详见 degrade README。
 
 ```bash
 .venv/bin/python -m superresolution.degrade --list-versions
@@ -234,10 +240,20 @@ resize → 色差 → 高斯模糊 / 失焦 / 运动模糊 → 残影 / 拖影 /
 # 生成 v2：每张 HR 两个变体，输出约 1.5 GB
 .venv/bin/python -m superresolution.degrade --version v2 --variants 2 --scale 4 --seed 42
 
+# 生成 v3：配对 HR 目标 + 同内容 3 档强度（0.5/0.75/1.0），约 22 GB
+.venv/bin/python -m superresolution.degrade --version v3 --variants 3 \
+  --variant-mode severity --severity-schedule 0.5,0.75,1.0 --workers 8
+
 # 用 ESP32 v2 LR 训练（可从 res05 初始化）
 .venv/bin/python -m superresolution.train \
   --model edsr --lr-type esp32_v2 --scale 4 \
   --init-from runs/res05/best.pth --lr 1e-4 --epochs 60 \
+  --patch-size 192 --batch-size 16
+
+# v3 课程训练：先 v0，再 v0,v1，最后全部
+.venv/bin/python -m superresolution.train \
+  --model edsr --lr-type esp32_v3 --variant v0 \
+  --init-from runs/res05/best.pth --lr 1e-4 --epochs 40 \
   --patch-size 192 --batch-size 16
 ```
 
@@ -246,6 +262,9 @@ resize → 色差 → 高斯模糊 / 失焦 / 运动模糊 → 残影 / 拖影 /
 ```bash
 .venv/bin/python -c "from superresolution.degrade import fingerprint; print(fingerprint('v2'))"
 # 4bee71cbf19db7a48ddc28232d096c311833a29962684187afbc0b78ceb4f28c
+
+.venv/bin/python -c "from superresolution.degrade import fingerprint; print(fingerprint('v3'))"
+# 9cf0ce7bd54f1c351895c53320d9091555507277e8429d9c06fb693cd5a1faa4
 ```
 
 ### 产物
@@ -254,7 +273,9 @@ resize → 色差 → 高斯模糊 / 失焦 / 运动模糊 → 残影 / 拖影 /
 |---|---|---:|---|
 | v1 LR | `data/*/…_LR_esp32_v1/X4/v0/` | 3,550 张 / ~718 MB | 否 |
 | v2 LR | `data/*/…_LR_esp32_v2/X4/v0/`、`v1/` | 7,100 张 / ~1.5 GB | 否 |
-| v1/v2 manifest | `docs/manifests/v1/`、`v2/` | ~100 KB | **是** |
+| v3 LR | `data/*/…_LR_esp32_v3/X4/v0..v2/` | 10,650 张 / ~2.4 GB | 否 |
+| v3 HR target | `data/*/…_HR_esp32_v3/X4/v0..v2/` | 10,650 张 / ~20 GB | 否 |
+| v1/v2/v3 manifest | `docs/manifests/v1/`、`v2/`、`v3/` | ~130 KB | **是** |
 | 真实 ESP32 参考图 | `data/esp32_camera/` | ~19 MB | 否（作者本地） |
 
 - 参考图 `data01` 只在作者本地，用于校准和人工审查；**模型已冻结，队友不需要重跑校准**。

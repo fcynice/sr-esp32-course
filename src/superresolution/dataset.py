@@ -27,13 +27,21 @@ from torch.utils.data import Dataset
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 
-def _find_lr_files(lr_dir: Path, stem: str, scale: int) -> list[Path]:
+def _find_lr_files(
+    lr_dir: Path,
+    stem: str,
+    scale: int,
+    variants: Iterable[str] | None = None,
+) -> list[Path]:
     """Find flat LR files and variant subdirectories (``v0``, ``v1``, ...)."""
     pattern = f"{stem}x{scale}.*"
     matches = list(lr_dir.glob(pattern))
+    wanted = set(variants) if variants else None
     if lr_dir.is_dir():
         for child in sorted(lr_dir.iterdir()):
             if child.is_dir() and re.fullmatch(r"v\d+", child.name.lower()):
+                if wanted is not None and child.name not in wanted:
+                    continue
                 matches.extend(child.glob(pattern))
     return sorted(set(matches))
 
@@ -82,11 +90,12 @@ def collect_hr_items(
     lr_dirs: dict[str, str | Path],
     scale: int,
     exts: Iterable[str] = IMG_EXTS,
+    variants: Iterable[str] | None = None,
 ) -> list[tuple[Path, dict[str, list[Path]]]]:
     """Group each HR file with all available LR variants per type.
 
     ``lr_dirs`` maps an LR type (e.g. ``"esp32_v2"``) to its directory.  Each
-    type may contain flat files or variant subdirectories ``v0/``, ``v1/``, ...
+    type may contain flat files or variant subdirectories ``v0/``, ``v1``, ...
     Returns ``(hr_path, {lr_type: [lr_path, ...]})``; HR files without any
     matching LR are skipped.
     """
@@ -100,11 +109,81 @@ def collect_hr_items(
             continue
         lrs: dict[str, list[Path]] = {}
         for lr_type, lr_dir in lr_dirs.items():
-            matches = _find_lr_files(lr_dir, hr.stem, scale)
+            matches = _find_lr_files(lr_dir, hr.stem, scale, variants)
             if matches:
                 lrs[lr_type] = matches
         if lrs:
             items.append((hr, lrs))
+    return items
+
+
+def _find_hr_targets(
+    hr_target_dir: Path,
+    stem: str,
+    variants: Iterable[str] | None = None,
+) -> dict[str, Path]:
+    """Find paired HR targets in variant subdirs (``v0/``) or flat."""
+    out: dict[str, Path] = {}
+    if not hr_target_dir.is_dir():
+        return out
+    wanted = set(variants) if variants else None
+    for child in sorted(hr_target_dir.iterdir()):
+        if not child.is_dir() or not re.fullmatch(r"v\d+", child.name.lower()):
+            continue
+        if wanted is not None and child.name not in wanted:
+            continue
+        matches = [
+            p for p in child.glob(f"{stem}.*") if p.suffix.lower() in IMG_EXTS
+        ]
+        if matches:
+            out[child.name] = sorted(matches)[0]
+    flat = [
+        p for p in hr_target_dir.glob(f"{stem}.*") if p.suffix.lower() in IMG_EXTS
+    ]
+    if flat:
+        out[""] = sorted(flat)[0]
+    return out
+
+
+def collect_paired_items(
+    hr_dir: str | Path,
+    lr_dir: str | Path,
+    hr_target_dir: str | Path,
+    scale: int,
+    variants: Iterable[str] | None = None,
+    exts: Iterable[str] = IMG_EXTS,
+) -> list[tuple[Path, list[tuple[Path, Path]]]]:
+    """Group HR files with paired ``(hr_target, lr)`` variants.
+
+    Used by v3-style paired degradations: every LR variant has a matching
+    tone-/clipping-matched HR target in ``hr_target_dir/<variant>/``.  Returns
+    ``(clean_hr, [(hr_target, lr), ...])``; the clean HR is only used to group
+    the images and is not the training target.
+    """
+    hr_dir = Path(hr_dir)
+    lr_dir = Path(lr_dir)
+    hr_target_dir = Path(hr_target_dir)
+    exts = {e.lower() for e in exts}
+
+    items: list[tuple[Path, list[tuple[Path, Path]]]] = []
+    for hr in sorted(hr_dir.iterdir()):
+        if not hr.is_file() or hr.suffix.lower() not in exts:
+            continue
+        lrs = _find_lr_files(lr_dir, hr.stem, scale, variants)
+        if not lrs:
+            continue
+        targets = _find_hr_targets(hr_target_dir, hr.stem, variants)
+        if not targets:
+            continue
+        pairs: list[tuple[Path, Path]] = []
+        for lr_path in lrs:
+            parent = lr_path.parent.name
+            variant = parent if re.fullmatch(r"v\d+", parent.lower()) else ""
+            target = targets.get(variant) or targets.get("")
+            if target is not None:
+                pairs.append((target, lr_path))
+        if pairs:
+            items.append((hr, pairs))
     return items
 
 

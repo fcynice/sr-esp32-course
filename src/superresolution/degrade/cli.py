@@ -41,6 +41,7 @@ from tqdm import tqdm
 from . import (
     DEFAULT_VERSION,
     degrade_image,
+    degrade_pair,
     fingerprint,
     get_version,
     list_versions,
@@ -57,17 +58,20 @@ SPLITS: dict[str, dict[str, str]] = {
     "div2k_train": {
         "hr": "DIV2K/DIV2K_train_HR",
         "lr": "DIV2K/DIV2K_train_LR_esp32_{version}",
+        "hr_target": "DIV2K/DIV2K_train_HR_esp32_{version}",
         "profile_mode": "weighted",
     },
     "div2k_valid": {
         "hr": "DIV2K/DIV2K_valid_HR",
         "lr": "DIV2K/DIV2K_valid_LR_esp32_{version}",
+        "hr_target": "DIV2K/DIV2K_valid_HR_esp32_{version}",
         "profile_mode": "cycle",
     },
     "flickr2k": {
         # All 2650 HR images.  train.py keeps its existing 95/5 HR-level split.
         "hr": "Flickr2K/Flickr2K_HR",
         "lr": "Flickr2K/Flickr2K_LR_esp32_{version}",
+        "hr_target": "Flickr2K/Flickr2K_HR_esp32_{version}",
         "profile_mode": "weighted",
     },
 }
@@ -77,8 +81,10 @@ SPLITS: dict[str, dict[str, str]] = {
 class Task:
     source: Path
     target: Path
+    hr_target: Path | None
     source_rel: str
     target_rel: str
+    hr_target_rel: str | None
     split: str
     variant: int
     profile: str
@@ -87,6 +93,8 @@ class Task:
     scale: int
     severity: float
     output_format: str
+    hr_format: str
+    paired: bool
 
 
 def _relative(path: Path) -> str:
@@ -132,15 +140,27 @@ def _sample_profile(
 def _process_one(task: Task) -> dict[str, object]:
     try:
         with Image.open(task.source) as im:
-            hr = im.convert("RGB")
-        lr, spec = degrade_image(
-            hr,
-            version=task.version,
-            seed=task.seed,
-            profile=task.profile,
-            scale=task.scale,
-            severity=task.severity,
-        )
+            hr_clean = im.convert("RGB")
+        if task.paired:
+            hr_target, lr, spec = degrade_pair(
+                hr_clean,
+                version=task.version,
+                seed=task.seed,
+                profile=task.profile,
+                scale=task.scale,
+                severity=task.severity,
+            )
+        else:
+            hr_target = None
+            lr, spec = degrade_image(
+                hr_clean,
+                version=task.version,
+                seed=task.seed,
+                profile=task.profile,
+                scale=task.scale,
+                severity=task.severity,
+            )
+
         task.target.parent.mkdir(parents=True, exist_ok=True)
         if task.output_format == "jpg":
             # The degradation already includes a JPEG round-trip; use a high
@@ -149,7 +169,6 @@ def _process_one(task: Task) -> dict[str, object]:
         else:
             lr.save(task.target, format="PNG")
 
-        stats = image_stats(lr)
         record = {
             "split": task.split,
             "variant": task.variant,
@@ -161,8 +180,18 @@ def _process_one(task: Task) -> dict[str, object]:
             "severity": task.severity,
             "seed": task.seed,
             "spec": spec,
-            "stats": stats,
+            "stats": image_stats(lr),
         }
+        if hr_target is not None and task.hr_target is not None:
+            task.hr_target.parent.mkdir(parents=True, exist_ok=True)
+            if task.hr_format == "jpg":
+                hr_target.save(
+                    task.hr_target, format="JPEG", quality=95, subsampling=0
+                )
+            else:
+                hr_target.save(task.hr_target, format="PNG")
+            record["hr"] = task.hr_target_rel
+            record["hr_stats"] = image_stats(hr_target)
         return {"ok": True, "record": record}
     except Exception as exc:  # noqa: BLE001 - report per-file failures
         return {"ok": False, "source": str(task.source), "error": repr(exc)}
@@ -173,6 +202,7 @@ def _build_tasks(
     data_root: Path,
     profiles: list[str],
     weights: dict[str, float],
+    severities: list[float],
 ) -> tuple[list[Task], dict[str, dict[str, int]]]:
     splits = [x.strip() for x in args.splits.split(",") if x.strip()]
     unknown = [x for x in splits if x not in SPLITS]
@@ -180,6 +210,8 @@ def _build_tasks(
         raise SystemExit(f"unknown splits: {unknown}; available: {list(SPLITS)}")
 
     variants = max(1, int(args.variants))
+    version_module = get_version(args.version)
+    paired = hasattr(version_module, "run_pair")
     tasks: list[Task] = []
     counts: dict[str, dict[str, int]] = {}
     for split in splits:
@@ -187,6 +219,13 @@ def _build_tasks(
         hr_dir = data_root / meta["hr"]
         lr_dir = (
             data_root / meta["lr"].format(version=args.version) / f"X{args.scale}"
+        )
+        hr_target_dir = (
+            data_root
+            / meta["hr_target"].format(version=args.version)
+            / f"X{args.scale}"
+            if paired
+            else None
         )
         files = collect_hr_files(hr_dir)
         if not files:
@@ -202,9 +241,12 @@ def _build_tasks(
         for index, source in enumerate(files):
             source_rel = _relative(source)
             for variant in range(variants):
-                seed = _seed_for(args.seed, source_rel, variant)
+                # severity mode: same profile/spec for every variant, only the
+                # global strength changes; independent mode: fully random variants.
+                seed_variant = 0 if args.variant_mode == "severity" else variant
+                seed = _seed_for(args.seed, source_rel, seed_variant)
                 if mode == "cycle":
-                    slot = index * variants + variant
+                    slot = index if args.variant_mode == "severity" else index * variants + variant
                     profile = profiles[slot % len(profiles)]
                 else:
                     profile = _sample_profile(
@@ -216,23 +258,41 @@ def _build_tasks(
                     / f"v{variant}"
                     / f"{source.stem}x{args.scale}.{args.output_format}"
                 )
-                if target.exists() and not args.overwrite:
+                hr_target = None
+                hr_target_rel = None
+                if paired and hr_target_dir is not None:
+                    hr_target = (
+                        hr_target_dir
+                        / f"v{variant}"
+                        / f"{source.stem}.{args.hr_format}"
+                    )
+                    hr_target_rel = _relative(hr_target)
+
+                lr_exists = target.exists()
+                hr_exists = (not paired) or (
+                    hr_target is not None and hr_target.exists()
+                )
+                if lr_exists and hr_exists and not args.overwrite:
                     skipped += 1
                     continue
                 tasks.append(
                     Task(
                         source=source,
                         target=target,
+                        hr_target=hr_target,
                         source_rel=source_rel,
                         target_rel=_relative(target),
+                        hr_target_rel=hr_target_rel,
                         split=split,
                         variant=variant,
                         profile=profile,
                         seed=seed,
                         version=args.version,
                         scale=args.scale,
-                        severity=args.severity,
+                        severity=severities[variant],
                         output_format=args.output_format,
+                        hr_format=args.hr_format,
+                        paired=paired,
                     )
                 )
                 queued += 1
@@ -252,15 +312,21 @@ def _write_manifest(
     records: list[dict[str, object]],
     counts: dict[str, dict[str, int]],
     errors: list[dict[str, object]],
+    severities: list[float],
 ) -> None:
     manifest_dir.mkdir(parents=True, exist_ok=True)
+    paired = hasattr(get_version(args.version), "run_pair")
     header = {
         "created": datetime.now().isoformat(timespec="seconds"),
         "version": args.version,
         "fingerprint": fingerprint(args.version),
         "scale": args.scale,
         "severity": args.severity,
+        "severity_schedule": severities,
+        "paired": paired,
+        "hr_format": args.hr_format if paired else None,
         "seed": args.seed,
+        "variant_mode": args.variant_mode,
         "profiles": profiles,
         "profile_mode": args.profile_mode,
         "output_format": args.output_format,
@@ -271,6 +337,16 @@ def _write_manifest(
         "outputs": {
             split: {
                 "root": f"{meta['lr'].format(version=args.version)}/X{args.scale}",
+                **(
+                    {
+                        "hr_target_root": (
+                            f"{meta['hr_target'].format(version=args.version)}"
+                            f"/X{args.scale}"
+                        )
+                    }
+                    if paired
+                    else {}
+                ),
                 "variants": [
                     f"v{i}" for i in range(max(1, int(args.variants)))
                 ],
@@ -300,6 +376,8 @@ def _write_manifest(
     summary = {
         "version": args.version,
         "fingerprint": header["fingerprint"],
+        "paired": paired,
+        "severity_schedule": severities,
         "generated": len(records),
         "overall": summarize([r["stats"] for r in records]),  # type: ignore[index]
         "by_profile": by_profile,
@@ -321,6 +399,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--scale", type=int, default=4, choices=[2, 3, 4, 8])
     p.add_argument("--version", default=DEFAULT_VERSION, choices=list(list_versions()))
     p.add_argument("--severity", type=float, default=1.0)
+    p.add_argument(
+        "--severity-schedule",
+        type=str,
+        default="",
+        help="comma-separated per-variant severities, e.g. 0.5,0.75,1.0",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--splits",
@@ -345,6 +429,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["png", "jpg"],
         default="png",
         help="PNG keeps the baked-in JPEG artifacts without another lossy encode",
+    )
+    p.add_argument(
+        "--hr-format",
+        choices=["png", "jpg"],
+        default="png",
+        help="HR target format for paired versions (PNG recommended)",
+    )
+    p.add_argument(
+        "--variant-mode",
+        choices=["independent", "severity"],
+        default="independent",
+        help=(
+            "independent = every variant is a fresh random degradation; "
+            "severity = same profile/spec for all variants, only --severity-schedule differs"
+        ),
     )
     p.add_argument("--max-items", type=int, default=0, help="debug: cap each split")
     p.add_argument(
@@ -390,17 +489,31 @@ def main(argv: list[str] | None = None) -> None:
         profiles = available
     weights = profile_weights(args.version)
 
+    variants = max(1, int(args.variants))
+    if args.severity_schedule.strip():
+        severities = [
+            float(x) for x in args.severity_schedule.split(",") if x.strip()
+        ]
+        if len(severities) != variants:
+            raise SystemExit(
+                f"--severity-schedule has {len(severities)} values but "
+                f"--variants is {variants}"
+            )
+    else:
+        severities = [args.severity] * variants
+
     data_root = _resolve_project_path(args.data_root)
     manifest_dir = _resolve_project_path(args.manifest_dir) / args.version
 
-    tasks, counts = _build_tasks(args, data_root, profiles, weights)
+    tasks, counts = _build_tasks(args, data_root, profiles, weights, severities)
     total = sum(c["total"] for c in counts.values())
     queued = sum(c["queued"] for c in counts.values())
     skipped = sum(c["skipped"] for c in counts.values())
-    variants = max(1, int(args.variants))
+    paired = hasattr(get_version(args.version), "run_pair")
     print(
         f"version: {args.version} | variants: {variants} | "
-        f"fingerprint: {fingerprint(args.version)}"
+        f"variant_mode: {args.variant_mode} | severity: {severities} | "
+        f"paired: {paired} | fingerprint: {fingerprint(args.version)}"
     )
     for split, c in counts.items():
         out_dir = (
@@ -408,10 +521,18 @@ def main(argv: list[str] | None = None) -> None:
             / SPLITS[split]["lr"].format(version=args.version)
             / f"X{args.scale}"
         )
+        hr_line = ""
+        if paired:
+            hr_dir = (
+                data_root
+                / SPLITS[split]["hr_target"].format(version=args.version)
+                / f"X{args.scale}"
+            )
+            hr_line = f" | hr_target={_relative(hr_dir)}"
         print(
             f"  {split:14s} files={c.get('files', 0):5d} total={c['total']:5d} "
             f"queued={c['queued']:5d} skipped={c['skipped']:5d} -> "
-            f"{_relative(out_dir)}/v0..v{variants - 1}"
+            f"{_relative(out_dir)}/v0..v{variants - 1}{hr_line}"
         )
     print(f"total={total} queued={queued} skipped={skipped}")
 
@@ -442,7 +563,9 @@ def main(argv: list[str] | None = None) -> None:
 
     records.sort(key=lambda r: str(r["lr"]))
     if not args.no_manifest:
-        _write_manifest(manifest_dir, args, profiles, records, counts, errors)
+        _write_manifest(
+            manifest_dir, args, profiles, records, counts, errors, severities
+        )
         print(f"manifest: {_relative(manifest_dir / 'manifest.jsonl')}")
         print(f"summary:  {_relative(manifest_dir / 'summary.json')}")
 

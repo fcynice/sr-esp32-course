@@ -20,6 +20,7 @@ src/superresolution/degrade/
 ├── ops.py        # 底层算子（随版本冻结）
 ├── v1.py         # v1 配方（已冻结）
 ├── v2.py         # v2 配方：削弱 bloom / ghosting
+├── v3.py         # v3 配方：配对 HR/LR（相机固有色调作用于 HR 目标）
 ├── stats.py      # 模拟图 / 参考图统计
 ├── cli.py        # LR 数据集生成 CLI
 └── __main__.py   # python -m superresolution.degrade
@@ -29,6 +30,7 @@ src/superresolution/degrade/
 |---|---|---|
 | `v1` | 初始审核版本，保留完整 bloom / ghosting | `555a9e08e8de9a57cc49b50564ddc8211cc8bff72bf972318b4150190c05ee9a` |
 | `v2` | 默认版本；`overexposed` bloom 从 `0.15–0.55` 降到 `0–0.08`，ghosting 强度/位移/拖影减弱 | `4bee71cbf19db7a48ddc28232d096c311833a29962684187afbc0b78ceb4f28c` |
+| `v3` | **配对版本**：相机固有色调/裁切/bloom/暗角/色差作用于 HR 目标，LR 只叠加拍摄退化；支持 severity 课程 | `9cf0ce7b…`（以 manifest 为准） |
 
 > v2 的定位是“削弱 bloom / ghosting”，不再声称“修复高光黑圈”。
 > 当前测试表明：v2 下黑圈仍然存在，贡献不只来自 bloom，详见
@@ -159,7 +161,100 @@ batch 16、L1、从 `res05` 初始化。
 > EDSR-lite 的容量不是首要问题：重退化 profile 仍有 +2~+6 dB 提升，
 > 单改 `--channels` / `--n-blocks` 不会消除这个偏置。
 
-## 退化管线
+## v3：配对退化（已实现）
+
+v3 的目标不是改“看起来像不像 ESP32”，而是解决 v1/v2 的**训练目标不一致**：
+v1/v2 把曝光/白平衡/对比度/高光裁切/bloom 只加在 LR 上，HR 目标仍是干净
+DIV2K，模型被迫盲反演色调，L1 下就会压暗背景、在裁切高光周围产生暗环。
+
+v3 的做法是**先生成与 LR 同色调的 HR 目标**，再降采样出 LR：
+
+```text
+HR clean
+  → 相机固有（HR 分辨率）: 镜头软焦*、色差*、曝光/gamma/对比度/黑位、
+    白平衡/饱和度、高光 knee、bloom*、暗角 → clip → HR target
+  → resize 到 LR
+  → 拍摄退化（仅 LR）: 失焦、运动模糊、残影、拖影、条带、
+    传感器噪声、posterize、JPEG → LR
+```
+
+\* 镜头软焦 / 色差 / bloom 的参数按 `scale` 放大，保证降采样后的观感与 LR 一致。
+
+| 作用对象 | 效果 |
+|---|---|
+| HR + LR | 曝光、gamma、对比度、黑位、白平衡、绿偏、饱和度、高光 knee、clip、暗角、bloom、色差、镜头软焦 |
+| 仅 LR | 失焦、运动模糊、残影/拖影、条带、传感器噪声、posterize、JPEG |
+
+这样：
+
+- LR 仍然保留 ESP32 的暗部/绿偏/低饱和/软焦/噪声/JPEG/高光裁切观感；
+- HR 目标有同样的色调、裁切、暗角、bloom，模型不再需要猜色调；
+- 高光在 HR/LR 中都被同样裁切，模型不会为了“恢复”高光而在边缘压出暗环；
+- 模型只需要学：去失焦/运动/残影、去噪、去 JPEG、×4 上采样。
+
+实测一致性：同一对 HR target / LR 的平均亮度完全一致（例如 112.7 ↔ 112.7），
+降采样后的 MAE 约 0.01–0.03（只来自噪声/JPEG/运动）。
+
+### 生成 v3
+
+```bash
+# 推荐：同内容、3 个强度（0.5 / 0.75 / 1.0），用于课程学习
+.venv/bin/python -m superresolution.degrade \
+  --version v3 --variants 3 --variant-mode severity \
+  --severity-schedule 0.5,0.75,1.0 --workers 8
+
+# 只生成一小批检查
+.venv/bin/python -m superresolution.degrade \
+  --version v3 --splits div2k_valid --max-items 8 --variants 3 \
+  --variant-mode severity --severity-schedule 0.5,0.75,1.0
+```
+
+输出（v3 每个 LR 都有一个配对的 HR 目标）：
+
+```text
+data/DIV2K/DIV2K_train_LR_esp32_v3/X4/v0..v2/0001x4.png
+data/DIV2K/DIV2K_train_HR_esp32_v3/X4/v0..v2/0001.png      # 配对 HR 目标
+data/DIV2K/DIV2K_valid_LR_esp32_v3/X4/v0..v2/0801x4.png
+data/DIV2K/DIV2K_valid_HR_esp32_v3/X4/v0..v2/0801.png
+data/Flickr2K/Flickr2K_LR_esp32_v3/X4/v0..v2/000001x4.png
+data/Flickr2K/Flickr2K_HR_esp32_v3/X4/v0..v2/000001.png
+```
+
+- `--variant-mode independent`（默认）：每个变体是独立随机退化；
+- `--variant-mode severity`：同一张图的所有变体共享 profile/随机参数，只有全局强度按
+  `--severity-schedule` 变化，适合“先弱后强”的课程学习；
+- `--hr-format png`（默认）：HR 目标无损保存；不建议用 jpg，避免给目标再引入压缩伪影。
+
+### 训练 v3
+
+```bash
+# 阶段 1：只用最轻的 v0（severity 0.5），从 res05 初始化
+.venv/bin/python -m superresolution.train \
+  --model edsr --lr-type esp32_v3 --variant v0 \
+  --init-from runs/res05/best.pth --lr 1e-4 --epochs 40 \
+  --patch-size 192 --batch-size 16
+
+# 阶段 2：加入 v1（0.75），或改用 v1
+.venv/bin/python -m superresolution.train \
+  --model edsr --lr-type esp32_v3 --variant v0,v1 \
+  --init-from runs/resXX/best.pth --lr 5e-5 --epochs 30 \
+  --patch-size 192 --batch-size 16
+
+# 阶段 3：全部 v0,v1,v2（1.0）
+.venv/bin/python -m superresolution.train \
+  --model edsr --lr-type esp32_v3 \
+  --init-from runs/resXX/best.pth --lr 5e-5 --epochs 30 \
+  --patch-size 192 --batch-size 16
+```
+
+- `--variant` 控制使用哪些变体；默认使用全部。
+- 验证使用**所选变体中的第一个**（课程阶段建议始终包含 `v0`，这样各阶段 PSNR 可比）。
+- v3 的验证目标是对应的 **v3 HR 目标**，不是干净 DIV2K；PSNR 不能与 v1/v2/bicubic
+  的数字直接横比。
+- 训练使用普通的 `SRTrainDataset`（每对 `(HR target, LR)` 一个样本），不再需要
+  `SRMixTrainDataset` 的随机变体选择。
+
+## 退化管线（v1/v2）
 
 ```text
 1. resize 到 LR（bicubic/lanczos/bilinear）
@@ -184,12 +279,17 @@ data/
 │   ├── DIV2K_train_LR_esp32_v1/X4/v0/0001x4.png
 │   ├── DIV2K_train_LR_esp32_v2/X4/v0/0001x4.png
 │   ├── DIV2K_train_LR_esp32_v2/X4/v1/0001x4.png
+│   ├── DIV2K_train_LR_esp32_v3/X4/v0..v2/0001x4.png
+│   ├── DIV2K_train_HR_esp32_v3/X4/v0..v2/0001.png   # 配对 HR 目标
 │   ├── DIV2K_valid_LR_esp32_v1/X4/v0/0801x4.png
-│   └── DIV2K_valid_LR_esp32_v2/X4/v0/0801x4.png
+│   ├── DIV2K_valid_LR_esp32_v2/X4/v0/0801x4.png
+│   └── DIV2K_valid_LR_esp32_v3/X4/v0..v2/0801x4.png
 └── Flickr2K/
     ├── Flickr2K_LR_esp32_v1/X4/v0/000001x4.png
     ├── Flickr2K_LR_esp32_v2/X4/v0/000001x4.png
-    └── Flickr2K_LR_esp32_v2/X4/v1/000001x4.png
+    ├── Flickr2K_LR_esp32_v2/X4/v1/000001x4.png
+    ├── Flickr2K_LR_esp32_v3/X4/v0..v2/000001x4.png
+    └── Flickr2K_HR_esp32_v3/X4/v0..v2/000001.png   # 配对 HR 目标
 ```
 
 规则：
@@ -203,7 +303,8 @@ data/
 ```text
 data/esp32_degrade_dataset/
 ├── v1/{manifest.json,manifest.jsonl,summary.json}
-└── v2/{manifest.json,manifest.jsonl,summary.json}
+├── v2/{manifest.json,manifest.jsonl,summary.json}
+└── v3/{manifest.json,manifest.jsonl,summary.json}   # 配对版本，记录 hr 路径与 hr_stats
 ```
 
 当前生成结果：
@@ -212,6 +313,10 @@ data/esp32_degrade_dataset/
 |---|---|---:|---:|
 | v1 | 1（`v0`） | 3,550 | ~718 MB |
 | v2 | 2（`v0`, `v1`） | 7,100 | ~1.5 GB |
+| v3 | 3（`v0..v2`，severity 0.5/0.75/1.0） | 10,650 LR + 10,650 HR targets | ~22 GB |
+
+> v3 的实际生成结果：`generated=10650, errors=0`，
+> `hr_target` 与 LR 逐对写入 `*_HR_esp32_v3/X4/vN/`。
 
 `manifest.json` 记录版本、指纹、seed、severity、各 split 数量；`summary.json`
 记录按 profile/split 的统计；逐文件 `manifest.jsonl` 记录每张图的 profile、seed、
@@ -222,6 +327,9 @@ data/esp32_degrade_dataset/
 训练时 `--lr-type esp32_v2` 会读取 `LR_esp32_v2/X4`，并把 `v0`、`v1` 都识别为
 同一 HR 的候选变体，每次取 patch 时随机选一个。验证固定使用 `v0`，保证不同
 epoch 的 PSNR 可比。
+
+`--lr-type esp32_v3` 还会读取 `*_HR_esp32_v3/X4` 里的配对 HR 目标，训练直接使用
+`(HR target, LR)` 对（`SRTrainDataset`），不再需要 `SRMixTrainDataset` 的随机变体选择。
 
 > LR 图片本身不进 Git；队友要么运行生成命令，要么从 Release/网盘获取。
 > 生成耗时取决于 CPU、磁盘和 workers 数量；v2 的 7,100 张建议预留几十分钟。
@@ -254,8 +362,14 @@ epoch 的 PSNR 可比。
 # 默认 v2 + 每张 HR 两个变体
 python -m superresolution.degrade --version v2 --variants 2 --scale 4
 
+# v3：配对 HR/LR + 3 个强度（课程学习）
+python -m superresolution.degrade --version v3 --variants 3 \
+  --variant-mode severity --severity-schedule 0.5,0.75,1.0 --workers 8
+
 # 只生成一小批做检查
 python -m superresolution.degrade --version v2 --splits div2k_valid --max-items 10
+python -m superresolution.degrade --version v3 --splits div2k_valid --max-items 10 \
+  --variants 3 --variant-mode severity --severity-schedule 0.5,0.75,1.0
 
 # 只启用部分 profile
 python -m superresolution.degrade --profiles green_indoor,lowlight_noise
@@ -270,9 +384,12 @@ python -m superresolution.degrade --version v1 --variants 1
 |---|---|---|
 | `--data-root` | `data` | 数据根目录 |
 | `--scale` | `4` | 降采样倍数，对应 `X4` |
-| `--version` | `v2` | 冻结退化版本 |
+| `--version` | `v2` | 退化版本：`v1` / `v2` / `v3`（v3 配对） |
 | `--variants` | `2` | 每个 HR 的 LR 变体数量，写入 `v0..vN` |
 | `--severity` | `1.0` | 全局退化强度 |
+| `--severity-schedule` | — | 每个变体各自的强度，如 `0.5,0.75,1.0`（长度须等于 `--variants`） |
+| `--variant-mode` | `independent` | `independent` 独立随机；`severity` 同图同参数，仅强度不同 |
+| `--hr-format` | `png` | v3 配对 HR 目标格式；建议保持 PNG |
 | `--seed` | `42` | 采样种子；每张图/每个变体使用稳定 hash |
 | `--splits` | 全部 | `div2k_train,div2k_valid,flickr2k` |
 | `--profiles` | 全部 | profile 子集 |
@@ -288,8 +405,8 @@ python -m superresolution.degrade --version v1 --variants 1
 其它 introspection：
 
 ```bash
-python -m superresolution.degrade --list-versions   # v1 v2
-python -m superresolution.degrade --list-profiles --version v2
+python -m superresolution.degrade --list-versions   # v1 v2 v3
+python -m superresolution.degrade --list-profiles --version v3
 ```
 
 ## 训练
@@ -318,6 +435,8 @@ python -m superresolution.train \
 - 每个 epoch 仍然是每张 HR 一个样本，但不同 epoch 会看到不同变体
 - 验证固定用 `v0`，PSNR 在不同 epoch 间保持可比
 - `--lr-type esp32_v1` 仍可读取旧的 v1 单变体数据
+- **v3 走配对分支**：`collect_paired_items` 把每个变体的 HR 目标和 LR 配对，
+  训练直接用 `SRTrainDataset`；具体命令见 [训练 v3](#训练-v3)。
 
 ## 注意
 
@@ -345,16 +464,7 @@ python -m superresolution.train \
 
 完整结果见 [`docs/RESULTS.md`](../../../docs/RESULTS.md)。
 
-### 待讨论：v3
+### v3
 
-v3 尚未实现，方案待讨论后确定。目标保持不变：**LR 要接近真实 ESP32 的画质/像素**，
-同时让训练目标变得可学习。当前已知约束：
-
-- 保留 v1/v2 的真实感来源（曝光、白平衡、绿偏、低饱和、软焦、噪声、JPEG、暗角、
-  高光裁切等）。
-- 需要解决 LR 与 HR 目标的光度/裁切不一致，避免模型盲反演色调而压暗背景/产生暗环。
-- 高光裁切是真实 ESP32 特征；如果保留，HR 目标也应保持同样的高光状态，或对不可恢复
-  高光做 loss mask。
-- 随机 blur 与 L1 会诱发锐化振铃；需要考虑 loss/正则或退化强度。
-- 评估需要按 profile 看，并加入真实 ESP32 高光的定性回归。
-- v3 的具体方案（目标对齐方式、哪些算子作用到 HR、是否加条件、loss 改动）待讨论。
+v3 已实现，设计、生成和训练命令见 [v3：配对退化（已实现）](#v3配对退化已实现)。
+v1/v2 保持冻结；旧数据仍可用 `--lr-type esp32_v1` / `esp32_v2` 读取。
