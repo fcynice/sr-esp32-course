@@ -36,6 +36,9 @@
 - 有 HR 且尺寸一致时，计算并显示 SR vs HR 的 PSNR / SSIM。
 - 推理在后台任务中执行，页面轮询进度；大图自动分块，避免显存不足。
 - SR 结果保存到 `data/sr_infer/results/`，支持下载。
+- **固定结果**：实时推理完成后可一键固定，把 LR / SR / HR 图片和本次推理元数据复制到
+  `data/sr_infer/pins/<pin_id>/`；顶部「固定结果」页面可只读打开，和实时推理一样做
+  LR/SR/HR 对比，但不加载模型、不调用 GPU。
 
 ## 目录结构
 
@@ -51,6 +54,7 @@ servers/sr_infer_server/
 ├── metrics.py           # PSNR / SSIM（基于 torch，无额外依赖）
 ├── inference.py         # 模型缓存 + 推理 + 结果落盘
 ├── jobs.py              # 单 GPU 串行后台任务
+├── pins.py              # 固定结果快照存储（LR/SR/HR + meta.json）
 ├── main.py              # FastAPI app
 ├── static/              # 免构建前端（HTML/CSS/JS）
 ├── requirements.txt
@@ -75,7 +79,7 @@ uv run uvicorn servers.sr_infer_server.main:app --host 127.0.0.1 --port 8001
 
 ```bash
 curl http://127.0.0.1:8001/api/health
-# 返回 GPU、run 数量、默认浏览目录等
+# 返回 GPU、run/pin 数量、默认浏览目录等
 ```
 
 常用参数：
@@ -85,6 +89,7 @@ uv run python -m servers.sr_infer_server \
   --host 127.0.0.1 --port 8001 \
   --runs-dir runs \
   --results-dir data/sr_infer/results \
+  --pins-dir data/sr_infer/pins \
   --device auto \
   --auto-tile 512 --tile-overlap 16 \
   --allowed-root data \
@@ -101,6 +106,7 @@ uv run python -m servers.sr_infer_server \
 | `SR_INFER_RUNS_DIR` | `runs` | 训练运行目录 |
 | `SR_INFER_DATA_DIR` | `data` | 数据根目录 |
 | `SR_INFER_RESULTS_DIR` | `data/sr_infer/results` | SR 结果目录 |
+| `SR_INFER_PINS_DIR` | `data/sr_infer/pins` | 固定结果快照目录 |
 | `SR_INFER_ALLOWED_ROOTS` | 项目根 | 允许浏览的目录，`:` 分隔 |
 | `SR_INFER_DEFAULT_BROWSE` | `data` | 页面默认打开的目录 |
 | `SR_INFER_DEVICE` | `auto` | `auto` / `cpu` / `cuda` / `cuda:0` |
@@ -129,6 +135,11 @@ uv run python -m servers.sr_infer_server \
 | `GET` | `/api/image?path=...&variant=thumb\|full` | 缩略图或原图 |
 | `POST` | `/api/infer` | 提交推理任务 |
 | `GET` | `/api/jobs/{job_id}` | 查询任务进度 / 结果 |
+| `GET` | `/api/pins` | 固定结果列表 |
+| `POST` | `/api/pins` | 固定一次已完成推理，body：`{"job_id": "..."}` |
+| `GET` | `/api/pins/{pin_id}` | 固定结果详情（含只读图片 URL） |
+| `DELETE` | `/api/pins/{pin_id}` | 删除固定结果及其快照文件 |
+| `GET` | `/api/pins/{pin_id}/image/{role}` | 固定结果图片（`lr`/`sr`/`hr`，`variant=thumb\|full`） |
 | `GET` | `/docs` | Swagger UI |
 
 提交推理：
@@ -147,6 +158,34 @@ curl -X POST http://127.0.0.1:8001/api/infer \
 ```bash
 curl http://127.0.0.1:8001/api/jobs/<job_id>
 ```
+
+## 固定结果（只读快照）
+
+实时推理成功后，结果区会出现「固定结果」按钮。点击后服务端会把这次推理的完整上下文
+复制到固定空间：
+
+```text
+data/sr_infer/pins/<pin_id>/
+├── meta.json       # 模型/权重/输入/训练参数/指标/源路径/时间
+├── lr.<ext>        # 推理输入图副本
+├── sr.png          # 推理输出副本
+└── hr.<ext>        # 有 HR 配对时的高清图副本（可选）
+```
+
+固定结果的特点：
+
+- **自包含**：LR/SR/HR 都是副本，原图或 `data/sr_infer/results/` 被移动/删除后仍可查看。
+- **不占 GPU**：固定空间只读本地快照，不加载模型、不执行推理。
+- **同样的对比功能**：左右并排、拖动线/角度、缩放平移、`LR / SR`、`SR / HR`、
+  `LR / HR` 切换都与实时推理一致。
+- **无 HR 也能固定**：固定后只有 LR / SR 两张图。
+- 同一个推理结果重复固定时不会创建重复项，会返回已有的固定结果。
+- 固定空间顶部导航为「固定结果」；列表按固定时间倒序；详情页可以删除固定结果
+  （会同时删除对应的快照目录）。
+
+`meta.json` 同时保存训练侧摘要（run、checkpoint、架构、训练 LR 类型、patch、epoch、
+最优 PSNR 等）和推理输入摘要（输入 LR 类型、dataset、尺寸、指标），因此固定空间
+不依赖 `runs/` 或原数据集也能展示这些信息。
 
 ## HR 配对规则
 
@@ -213,8 +252,9 @@ data/DIV2K/DIV2K_train_LR_esp32/profileA/X4/0001x4.png
   `overlap=16`；否则整图推理。输出像素超过 `SR_INFER_MAX_OUTPUT_PIXELS` 时会直接报错，
   避免一次推理占满显存/内存。
 - 结果保存为 `data/sr_infer/results/<时间戳>_<图片名>_x<scale>.png`。
+- 固定结果保存为 `data/sr_infer/pins/<pin_id>/`（LR/SR/HR 副本 + `meta.json`）。
 - PSNR/SSIM 仅在 HR 与 SR 尺寸完全一致时计算；尺寸不一致时页面会显示提示。
-- `data/` 已在 `.gitignore` 中忽略，结果不会进入版本库。
+- `data/` 已在 `.gitignore` 中忽略，结果和固定快照都不会进入版本库。
 
 ## 注意
 
@@ -232,5 +272,8 @@ data/DIV2K/DIV2K_train_LR_esp32/profileA/X4/0001x4.png
 | 页面目录为空 | `data/` 没下载，或 `--default-browse` 指向了不存在的目录 |
 | `403` / 路径被拒绝 | 路径不在 `--allowed-root` 内；用 `SR_INFER_ALLOWED_ROOTS` 或重复 `--allowed-root` 添加 |
 | CUDA OOM | 降低 `--auto-tile`（如 256），或先缩小输入图；也可以换更小的模型/权重 |
+| 固定结果页面为空 | 还没有固定过；先在实时推理结果上点「固定结果」 |
+| 点「固定结果」返回 `404 {"detail":"Not Found"}` | uvicorn 跑的是旧代码：启动后改过 `main.py`/`pins.py`，且没开 `--reload`，所以没有 `/api/pins` 路由。重启 `sr_infer_server`、刷新页面；旧推理任务会丢，需要重新推理再固定 |
+| 固定失败提示任务过期 | 推理任务只在内存保留最近 100 个；请在推理完成后立即固定，或重启前固定 |
 | 端口被占用 | `--port 8011` 换一个端口 |
 | 想局域网访问 | `--host 0.0.0.0`，但目录浏览接口会暴露给同网段，注意安全 |
