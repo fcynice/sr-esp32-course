@@ -24,6 +24,14 @@ const state = {
   pan: null,
   lineDrag: null,
   layoutRaf: 0,
+  page: "live", // live | pins
+  pins: [],
+  pinDetail: null,
+  activePinId: null,
+  resultJobId: null,
+  pinBusy: false,
+  liveSnapshot: null,
+  pinSnapshot: null,
 };
 
 const el = {};
@@ -39,6 +47,17 @@ function imageUrl(path, variant = "full", download = false) {
   const params = new URLSearchParams({ path, variant });
   if (download) params.set("download", "1");
   return `/api/image?${params.toString()}`;
+}
+
+function pinImageUrl(pinId, role, variant = "full", download = false) {
+  const params = new URLSearchParams({ variant });
+  if (download) params.set("download", "1");
+  return `/api/pins/${encodeURIComponent(pinId)}/image/${role}?${params.toString()}`;
+}
+
+function formatDateTime(value) {
+  if (!value) return "—";
+  return String(value).replace("T", " ").slice(0, 19);
 }
 
 function lrTypeText(value) {
@@ -106,11 +125,21 @@ function setBusy(busy) {
   el.runSelect.disabled = busy;
   el.ckptSelect.disabled = busy || !state.checkpoint;
   el.inferBtn.textContent = busy ? "推理中…" : "开始推理";
+  for (const button of $$("#mainNav button")) {
+    button.disabled = busy;
+  }
   updateInferButton();
+  updatePinControls();
 }
 
 function updateInferButton() {
-  el.inferBtn.disabled = state.busy || !state.selected || !state.checkpoint;
+  el.inferBtn.disabled =
+    state.busy || state.pinBusy || !state.selected || !state.checkpoint;
+  el.inferBtn.textContent = state.busy
+    ? "推理中…"
+    : state.pinBusy
+      ? "请稍候…"
+      : "开始推理";
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +260,7 @@ function onCheckpointChange() {
   clearResult();
 }
 
-function addInfoItem(label, value) {
+function appendInfoItem(container, label, value) {
   if (value === null || value === undefined || value === "") return;
   const item = document.createElement("div");
   item.className = "info-item";
@@ -246,7 +275,11 @@ function addInfoItem(label, value) {
   valueEl.title = String(value);
 
   item.append(labelEl, valueEl);
-  el.modelInfo.appendChild(item);
+  container.appendChild(item);
+}
+
+function addInfoItem(label, value) {
+  appendInfoItem(el.modelInfo, label, value);
 }
 
 function renderModelInfo() {
@@ -259,7 +292,8 @@ function renderModelInfo() {
   const info = state.run.info || {};
   const log = state.run.log || {};
 
-  addInfoItem("运行", state.run.name);  addInfoItem("架构", String(info.model || "?").toUpperCase());
+  addInfoItem("运行", state.run.name);
+  addInfoItem("架构", String(info.model || "?").toUpperCase());
   addInfoItem("训练倍数", info.scale ? `x${info.scale}` : null);
   addInfoItem("LR 类型", lrTypeText(info.lr_type));
   addInfoItem("结构", info.arch_text || null);
@@ -318,6 +352,390 @@ function renderModelInfo() {
     addInfoItem("当前权重", bits.join(" · "));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Pinned results
+// ---------------------------------------------------------------------------
+
+function updateModeButtons() {
+  for (const button of $$("#modeSwitch button")) {
+    button.classList.toggle("active", button.dataset.mode === state.mode);
+  }
+}
+
+async function loadPins(showLoading = true) {
+  if (showLoading) el.pinsLoading.classList.remove("hidden");
+  try {
+    const data = await api("/api/pins");
+    state.pins = data.pins || [];
+    el.pinCount.textContent = String(state.pins.length);
+    renderPinList();
+  } catch (error) {
+    state.pins = [];
+    el.pinCount.textContent = "0";
+    renderPinList();
+    toast(error.message, true);
+  } finally {
+    el.pinsLoading.classList.add("hidden");
+  }
+}
+
+function renderPinList() {
+  const pins = state.pins || [];
+  el.pinList.innerHTML = "";
+  el.pinsEmpty.classList.toggle("hidden", pins.length > 0);
+
+  for (const pin of pins) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className =
+      "pin-card" + (state.pinDetail && state.pinDetail.id === pin.id ? " active" : "");
+    card.dataset.id = pin.id;
+
+    const img = document.createElement("img");
+    img.src = pin.thumb_url;
+    img.loading = "lazy";
+    img.alt = pin.title;
+
+    const body = document.createElement("div");
+    body.className = "pin-card-body";
+
+    const title = document.createElement("strong");
+    title.textContent = pin.title;
+
+    const meta = document.createElement("span");
+    const metaBits = [];
+    if (pin.dataset) metaBits.push(pin.dataset);
+    if (pin.lr_type) metaBits.push(pin.lr_type);
+    metaBits.push(`${String(pin.model || "?").toUpperCase()} · x${pin.scale}`);
+    meta.textContent = metaBits.join(" · ");
+
+    const metrics = document.createElement("span");
+    metrics.className = "pin-card-metrics";
+    metrics.textContent = pin.metrics
+      ? `PSNR ${Number(pin.metrics.psnr).toFixed(2)} dB · SSIM ${Number(pin.metrics.ssim).toFixed(4)}`
+      : pin.has_hr
+        ? "无指标"
+        : "无 HR";
+
+    const time = document.createElement("time");
+    time.textContent = formatDateTime(pin.created_at);
+
+    body.append(title, meta, metrics, time);
+    card.append(img, body);
+    card.addEventListener("click", () => openPin(pin.id));
+    el.pinList.appendChild(card);
+  }
+}
+
+function updatePinInfoPanel() {
+  const detail = state.pinDetail;
+  el.pinInfo.innerHTML = "";
+
+  if (!detail) {
+    el.pinInfoMeta.textContent = "未选择固定结果";
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "从左侧选择一个固定结果。";
+    el.pinInfo.appendChild(empty);
+    el.pinDownloadBtn.classList.add("hidden");
+    el.pinDownloadBtn.removeAttribute("href");
+    el.pinDownloadBtn.removeAttribute("download");
+    el.deletePinBtn.disabled = true;
+    return;
+  }
+
+  const meta = detail.meta || {};
+  const model = meta.model || {};
+  const input = meta.input || {};
+  const training = meta.training || {};
+  const trainingLog = meta.training_log || {};
+  const images = meta.images || {};
+
+  el.pinInfoMeta.textContent = formatDateTime(detail.created_at);
+  appendInfoItem(el.pinInfo, "样例名称", detail.title);
+  appendInfoItem(el.pinInfo, "固定时间", formatDateTime(detail.created_at));
+  appendInfoItem(
+    el.pinInfo,
+    "模型",
+    `${String(model.model || "?").toUpperCase()} · x${model.scale}`
+  );
+  appendInfoItem(
+    el.pinInfo,
+    "运行/权重",
+    `${model.run || "?"}/${model.checkpoint || "?"}.pth`
+  );
+  appendInfoItem(
+    el.pinInfo,
+    "训练 LR 类型",
+    training.lr_type ? lrTypeText(training.lr_type) : null
+  );
+  appendInfoItem(el.pinInfo, "训练结构", training.arch_text || null);
+  appendInfoItem(
+    el.pinInfo,
+    "最优验证 PSNR",
+    trainingLog.best_psnr !== null && trainingLog.best_psnr !== undefined
+      ? `${Number(trainingLog.best_psnr).toFixed(2)} dB${trainingLog.best_epoch ? ` @ epoch ${trainingLog.best_epoch}` : ""}`
+      : null
+  );
+  appendInfoItem(el.pinInfo, "输入 LR", input.lr_name || null);
+  appendInfoItem(el.pinInfo, "输入 LR 类型", input.lr_type || null);
+  appendInfoItem(
+    el.pinInfo,
+    "训练集来源",
+    input.dataset && input.dataset.dataset ? input.dataset.dataset : null
+  );
+  appendInfoItem(
+    el.pinInfo,
+    "输入尺寸",
+    input.width && input.height ? `${input.width}×${input.height}` : null
+  );
+  appendInfoItem(
+    el.pinInfo,
+    "SR 尺寸",
+    images.sr && images.sr.width
+      ? `${images.sr.width}×${images.sr.height}`
+      : null
+  );
+  appendInfoItem(
+    el.pinInfo,
+    "HR 尺寸",
+    images.hr && images.hr.width
+      ? `${images.hr.width}×${images.hr.height}`
+      : null
+  );
+  if (meta.metrics) {
+    appendInfoItem(el.pinInfo, "PSNR", `${Number(meta.metrics.psnr).toFixed(2)} dB`);
+    appendInfoItem(el.pinInfo, "SSIM", Number(meta.metrics.ssim).toFixed(4));
+  } else if (meta.metrics_note) {
+    appendInfoItem(el.pinInfo, "指标提示", meta.metrics_note);
+  }
+  appendInfoItem(el.pinInfo, "原始 LR 路径", input.lr_path || null);
+
+  const srName = (images.sr && images.sr.name) || "sr.png";
+  el.pinDownloadBtn.href = pinImageUrl(detail.id, "sr", "full", true);
+  el.pinDownloadBtn.download = srName;
+  el.pinDownloadBtn.classList.remove("hidden");
+  el.deletePinBtn.disabled = state.pinBusy;
+}
+
+async function openPin(pinId) {
+  if (state.busy) {
+    toast("推理进行中，请稍候再打开固定结果", true);
+    return;
+  }
+  try {
+    const detail = await api(`/api/pins/${encodeURIComponent(pinId)}`);
+    state.pinDetail = detail;
+    state.activePinId = detail.id;
+    state.result = detail.result;
+    state.images = detail.images;
+    state.resultJobId = null;
+    state.mode = "side";
+    state.pair = "lr_sr";
+    state.swapped = false;
+    resetViewState();
+    updateModeButtons();
+    updateResultInfo();
+    updatePairAvailability();
+    renderComparison({ resetView: true });
+    updatePinInfoPanel();
+    updatePinControls();
+    renderPinList();
+    el.emptyStage.textContent = "选择一个固定结果";
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function pinCurrentResult() {
+  if (
+    state.page !== "live" ||
+    state.pinBusy ||
+    state.activePinId ||
+    !state.resultJobId
+  ) {
+    return;
+  }
+
+  state.pinBusy = true;
+  updatePinControls();
+  try {
+    const data = await api("/api/pins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.resultJobId }),
+    });
+    if (!data.pin || !data.pin.id) {
+      throw new Error("固定结果响应异常");
+    }
+    state.activePinId = data.pin.id;
+    state.pinBusy = false;
+    updatePinControls();
+    await loadPins(false);
+    toast(data.already_pinned ? "该推理结果之前已经固定过" : "已固定到固定结果空间");
+  } catch (error) {
+    state.pinBusy = false;
+    updatePinControls();
+    toast(error.message, true);
+  }
+}
+
+async function deleteActivePin() {
+  if (!state.pinDetail || state.pinBusy) return;
+  const pinId = state.pinDetail.id;
+  if (!window.confirm(`确定删除固定结果「${state.pinDetail.title}」吗？\n\n对应的 LR/SR/HR 快照文件也会删除。`)) {
+    return;
+  }
+
+  state.pinBusy = true;
+  updatePinControls();
+  try {
+    await api(`/api/pins/${encodeURIComponent(pinId)}`, { method: "DELETE" });
+    if (state.liveSnapshot && state.liveSnapshot.activePinId === pinId) {
+      state.liveSnapshot.activePinId = null;
+    }
+    if (state.pinSnapshot && state.pinSnapshot.activePinId === pinId) {
+      state.pinSnapshot = null;
+    }
+    state.pinBusy = false;
+    clearResult();
+    await loadPins(false);
+    el.emptyStage.textContent = "选择一个固定结果";
+    toast("已删除固定结果");
+  } catch (error) {
+    state.pinBusy = false;
+    updatePinControls();
+    toast(error.message, true);
+  }
+}
+
+function updatePinControls() {
+  const hasResult = Boolean(state.result && state.images.sr);
+  const pinned = Boolean(state.activePinId);
+  const busy = state.busy || state.pinBusy;
+
+  if (state.page === "live") {
+    el.pinBtn.classList.toggle("hidden", !hasResult);
+    el.pinBtn.disabled = busy || !hasResult || pinned;
+    el.pinBtn.textContent = pinned
+      ? "已固定"
+      : state.pinBusy
+        ? "固定中…"
+        : "固定结果";
+    el.viewPinBtn.classList.toggle("hidden", !pinned);
+  } else {
+    el.pinBtn.classList.add("hidden");
+    el.viewPinBtn.classList.add("hidden");
+  }
+
+  el.deletePinBtn.disabled = busy || !state.pinDetail;
+  el.pinDownloadBtn.classList.toggle("hidden", !state.pinDetail);
+  el.runSelect.disabled = busy;
+  el.ckptSelect.disabled = busy || !state.checkpoint;
+  updateInferButton();
+}
+
+function snapshotComparison() {
+  return {
+    result: state.result,
+    images: state.images,
+    pair: state.pair,
+    swapped: state.swapped,
+    mode: state.mode,
+    view: { ...state.view },
+    line: { ...state.line },
+    activePinId: state.activePinId,
+    pinDetail: state.pinDetail,
+    resultJobId: state.resultJobId,
+    download: {
+      href: el.downloadBtn.getAttribute("href"),
+      name: el.downloadBtn.getAttribute("download"),
+      visible: !el.downloadBtn.classList.contains("hidden"),
+    },
+  };
+}
+
+function restoreComparison(snapshot) {
+  if (!snapshot) {
+    clearResult();
+    return;
+  }
+
+  state.result = snapshot.result;
+  state.images = snapshot.images;
+  state.pair = snapshot.pair;
+  state.swapped = snapshot.swapped;
+  state.mode = snapshot.mode || "side";
+  state.view = { ...(snapshot.view || { z: 1, tx: 0, ty: 0 }) };
+  state.line = { ...(snapshot.line || { angle: 90, cx: null, cy: null }) };
+  state.activePinId = snapshot.activePinId || null;
+  state.pinDetail = snapshot.pinDetail || null;
+  state.resultJobId = snapshot.resultJobId || null;
+
+  updateModeButtons();
+  const angle = state.line.angle ?? 90;
+  el.angleSlider.value = String(angle);
+  el.angleValue.textContent = `${angle}°`;
+  updateResultInfo();
+  updatePairAvailability();
+  renderComparison();
+
+  const download = snapshot.download || {};
+  if (download.visible && download.href) {
+    el.downloadBtn.href = download.href;
+    if (download.name) el.downloadBtn.download = download.name;
+    el.downloadBtn.classList.remove("hidden");
+  } else {
+    el.downloadBtn.classList.add("hidden");
+    el.downloadBtn.removeAttribute("href");
+    el.downloadBtn.removeAttribute("download");
+  }
+
+  updatePinInfoPanel();
+  updatePinControls();
+  renderPinList();
+}
+
+async function setPage(page) {
+  if (page === state.page) return;
+  if (state.busy || state.pinBusy) {
+    toast("操作进行中，请稍候再切换页面", true);
+    return;
+  }
+
+  if (state.page === "live") {
+    state.liveSnapshot = snapshotComparison();
+  } else {
+    state.pinSnapshot = snapshotComparison();
+  }
+  state.page = page;
+
+  const isLive = page === "live";
+  for (const button of $$("#mainNav button")) {
+    button.classList.toggle("active", button.dataset.page === page);
+  }
+  el.liveSidebar.classList.toggle("hidden", !isLive);
+  el.pinsSidebar.classList.toggle("hidden", isLive);
+  el.modelPanel.classList.toggle("hidden", !isLive);
+  el.selectedPanel.classList.toggle("hidden", !isLive);
+  el.pinInfoPanel.classList.toggle("hidden", isLive);
+  el.emptyStage.textContent = isLive
+    ? "选择图片并点击「开始推理」后显示对比"
+    : "选择一个固定结果";
+
+  if (isLive) {
+    restoreComparison(state.liveSnapshot);
+  } else {
+    await loadPins(false);
+    restoreComparison(state.pinSnapshot);
+  }
+
+  updatePinControls();
+  updatePinInfoPanel();
+  renderPinList();
+}
+
 
 // ---------------------------------------------------------------------------
 // Directory browser
@@ -432,8 +850,8 @@ function highlightSelected() {
 }
 
 async function selectImage(path) {
-  if (state.busy) {
-    toast("推理进行中，请稍候再切换图片", true);
+  if (state.busy || state.pinBusy) {
+    toast("操作进行中，请稍候再切换图片", true);
     return;
   }
   try {
@@ -523,8 +941,12 @@ async function pollJob() {
 
 function finishSuccess(result) {
   clearTimeout(state.pollTimer);
+  state.resultJobId = state.jobId;
   state.jobId = null;
   state.result = result;
+  state.activePinId = null;
+  state.pinDetail = null;
+  state.pinBusy = false;
   state.busy = false;
   setBusy(false);
   hideError();
@@ -575,6 +997,9 @@ function finishSuccess(result) {
   el.downloadBtn.download = result.sr_name || "sr.png";
   el.downloadBtn.classList.remove("hidden");
 
+  updatePinControls();
+  updatePinInfoPanel();
+  renderPinList();
   toast("推理完成");
 }
 
@@ -608,6 +1033,10 @@ function clearResult() {
   state.images = { lr: null, sr: null, hr: null };
   state.pair = "lr_sr";
   state.swapped = false;
+  state.activePinId = null;
+  state.pinDetail = null;
+  state.resultJobId = null;
+  state.pinBusy = false;
   el.resultInfo.innerHTML = "";
   el.resultInfo.classList.add("hidden");
   el.metricText.textContent = "";
@@ -620,6 +1049,9 @@ function clearResult() {
   hideProgress();
   resetViewState();
   renderComparison();
+  updatePinControls();
+  updatePinInfoPanel();
+  renderPinList();
 }
 
 function hasHr() {
@@ -774,6 +1206,9 @@ function updateResultInfo() {
   };
 
   appendBit("SR", `${result.sr_width}×${result.sr_height}`);
+  if (result.pinned) {
+    appendBit("类型", "固定样例（只读快照）");
+  }
   appendBit(
     "模型",
     `${String(result.model || "").toUpperCase()} · x${result.scale} · ${result.run}/${result.checkpoint}.pth`
@@ -1104,6 +1539,8 @@ function cacheElements() {
   const ids = [
     "healthText",
     "devicePill",
+    "mainNav",
+    "pinCount",
     "runCount",
     "runSelect",
     "ckptSelect",
@@ -1112,6 +1549,8 @@ function cacheElements() {
     "selectedPreview",
     "inferBtn",
     "downloadBtn",
+    "pinBtn",
+    "viewPinBtn",
     "progressWrap",
     "progressBar",
     "progressText",
@@ -1158,6 +1597,19 @@ function cacheElements() {
     "resetViewBtn",
     "pairSwitch",
     "modeSwitch",
+    "liveSidebar",
+    "pinsSidebar",
+    "pinsLoading",
+    "pinList",
+    "pinsEmpty",
+    "refreshPins",
+    "modelPanel",
+    "selectedPanel",
+    "pinInfoPanel",
+    "pinInfoMeta",
+    "pinInfo",
+    "pinDownloadBtn",
+    "deletePinBtn",
     "toast",
   ];
   for (const id of ids) {
@@ -1170,6 +1622,19 @@ function bindUI() {
   el.ckptSelect.addEventListener("change", onCheckpointChange);
   el.inferBtn.addEventListener("click", startInfer);
   el.refreshBrowse.addEventListener("click", () => browse(state.browsePath));
+  el.pinBtn.addEventListener("click", pinCurrentResult);
+  el.viewPinBtn.addEventListener("click", async (event) => {
+    event.preventDefault();
+    if (!state.activePinId) return;
+    const pinId = state.activePinId;
+    if (state.page !== "pins") await setPage("pins");
+    await openPin(pinId);
+  });
+  el.refreshPins.addEventListener("click", () => loadPins());
+  el.deletePinBtn.addEventListener("click", deleteActivePin);
+  for (const button of $$("#mainNav button")) {
+    button.addEventListener("click", () => setPage(button.dataset.page));
+  }
 
   for (const button of $$("#modeSwitch button")) {
     button.addEventListener("click", () => {
@@ -1227,6 +1692,7 @@ async function init() {
   bindUI();
   await loadHealth();
   await loadRuns();
+  await loadPins(false);
   await browse(state.browsePath || "data");
 }
 

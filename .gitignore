@@ -18,6 +18,9 @@ esp_video/
 runs/
 *.pth
 
+# Presentation assets (generated for the course talk; local-only)
+presentation_assets/
+
 
 # Release assets are uploaded, never committed
 release_assets/

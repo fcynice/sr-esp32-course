@@ -122,6 +122,67 @@ a:hover {
   font-size: 12px;
 }
 
+.main-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0f131a;
+}
+
+.main-nav button {
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.main-nav button:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.main-nav button.active {
+  color: #fff;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px rgba(79, 140, 255, 0.35);
+}
+
+.main-nav button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.nav-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.main-nav button.active .nav-badge {
+  background: var(--accent);
+  color: #fff;
+}
+
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .device-pill {
   display: inline-flex;
   align-items: center;
@@ -379,6 +440,116 @@ select:focus {
 .button.secondary:hover {
   background: var(--panel-3);
   text-decoration: none;
+}
+
+.secondary:disabled,
+.button.secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.08);
+  color: #fecaca;
+  cursor: pointer;
+}
+
+.danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+}
+
+.danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pin-card {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 9px;
+  width: 100%;
+  padding: 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: #0f131a;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pin-card:hover {
+  border-color: rgba(79, 140, 255, 0.4);
+  background: #131924;
+}
+
+.pin-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.pin-card img {
+  width: 72px;
+  height: 58px;
+  object-fit: cover;
+  border-radius: 7px;
+  background: #0b0d11;
+}
+
+.pin-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pin-card strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pin-card span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.pin-card .pin-card-metrics {
+  color: var(--good);
+  font-variant-numeric: tabular-nums;
+}
+
+.pin-card time {
+  color: var(--muted-2);
+  font-size: 10px;
+}
+
+.pin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.pin-info-panel .empty {
+  grid-column: 1 / -1;
 }
 
 .progress-wrap {
@@ -957,6 +1128,16 @@ select:focus {
 }
 
 @media (max-width: 860px) {
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .main-nav {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+  }
+
   .layout {
     grid-template-columns: 1fr;
   }

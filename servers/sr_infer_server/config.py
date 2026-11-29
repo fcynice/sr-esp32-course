@@ -92,6 +92,14 @@ class Settings:
             )
         ).resolve()
     )
+    pins_dir: Path = field(
+        default_factory=lambda: Path(
+            _env_str(
+                "SR_INFER_PINS_DIR",
+                str(PROJECT_ROOT / "data" / "sr_infer" / "pins"),
+            )
+        ).resolve()
+    )
 
     # The browser is sandboxed to these roots.  The project root is always
     # present by default; extra roots can be supplied with a colon-separated
@@ -142,6 +150,7 @@ class Settings:
 
     def ensure_dirs(self) -> None:
         self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.pins_dir.mkdir(parents=True, exist_ok=True)
 
     def resolved_allowed_roots(self) -> list[Path]:
         roots: list[Path] = []
@@ -149,9 +158,9 @@ class Settings:
             resolved = Path(root).expanduser().resolve()
             if resolved not in roots:
                 roots.append(resolved)
-        # The results directory and data root must always be reachable by the
-        # image endpoints, even when they are configured outside the project.
-        for extra in (self.data_dir, self.results_dir):
+        # The results/pins directories and data root must always be reachable
+        # by the image endpoints, even when configured outside the project.
+        for extra in (self.data_dir, self.results_dir, self.pins_dir):
             resolved = Path(extra).expanduser().resolve()
             if resolved not in roots:
                 roots.append(resolved)

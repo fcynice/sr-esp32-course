@@ -15,6 +15,10 @@
         <p id="healthText">连接中…</p>
       </div>
     </div>
+    <nav class="main-nav" id="mainNav">
+      <button type="button" data-page="live" class="active">实时推理</button>
+      <button type="button" data-page="pins">固定结果 <span id="pinCount" class="nav-badge">0</span></button>
+    </nav>
     <div class="top-actions">
       <span class="device-pill" id="devicePill">设备检测中</span>
       <a href="/docs" target="_blank" rel="noreferrer">API 文档</a>
@@ -22,7 +26,7 @@
   </header>
 
   <main class="layout">
-    <aside class="sidebar">
+    <aside class="sidebar" id="liveSidebar">
       <section class="panel browser-panel">
         <div class="panel-head">
           <h2>图片目录</h2>
@@ -38,8 +42,21 @@
       </section>
     </aside>
 
+    <aside class="sidebar hidden" id="pinsSidebar">
+      <section class="panel browser-panel pins-panel">
+        <div class="panel-head">
+          <h2>固定结果</h2>
+          <button id="refreshPins" class="icon-btn" title="刷新固定结果">↻</button>
+        </div>
+        <p class="panel-hint">只读快照，不会重新推理，也不占用 GPU。</p>
+        <div id="pinsLoading" class="loading hidden">加载中…</div>
+        <div id="pinList" class="pin-list"></div>
+        <div id="pinsEmpty" class="empty hidden">还没有固定结果。<br>实时推理完成后点击「固定结果」。</div>
+      </section>
+    </aside>
+
     <section class="main">
-      <section class="panel model-panel">
+      <section class="panel model-panel" id="modelPanel">
         <div class="panel-head">
           <h2>推理模型</h2>
           <span id="runCount" class="muted"></span>
@@ -57,7 +74,7 @@
         <div id="modelInfo" class="info-grid"></div>
       </section>
 
-      <section class="panel selected-panel">
+      <section class="panel selected-panel" id="selectedPanel">
         <div class="panel-head">
           <h2>推理图片</h2>
           <span id="selectedMeta" class="muted">尚未选择图片</span>
@@ -69,12 +86,28 @@
           <div class="selected-actions">
             <button id="inferBtn" class="primary" disabled>开始推理</button>
             <a id="downloadBtn" class="button secondary hidden" download>下载 SR 图片</a>
+            <div class="action-row">
+              <button id="pinBtn" class="secondary hidden" disabled>固定结果</button>
+              <a id="viewPinBtn" class="button secondary hidden" href="#">查看固定结果</a>
+            </div>
             <div class="progress-wrap hidden" id="progressWrap">
               <div class="progress"><div id="progressBar"></div></div>
               <span id="progressText"></span>
             </div>
             <div id="errorText" class="error hidden"></div>
           </div>
+        </div>
+      </section>
+
+      <section class="panel pin-info-panel hidden" id="pinInfoPanel">
+        <div class="panel-head">
+          <h2>固定样例</h2>
+          <span id="pinInfoMeta" class="muted">未选择固定结果</span>
+        </div>
+        <div id="pinInfo" class="info-grid"></div>
+        <div class="pin-actions">
+          <a id="pinDownloadBtn" class="button secondary hidden" download>下载 SR 图片</a>
+          <button id="deletePinBtn" class="danger" disabled>删除固定结果</button>
         </div>
       </section>
 
