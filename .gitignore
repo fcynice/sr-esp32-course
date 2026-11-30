@@ -29,3 +29,8 @@ release_assets/
 for_infer/
 phone/
 servers/esp32_capture_server/
+
+# Local-only helper scripts (not part of the public course repo)
+baidu_image_scraper.py
+crawl.py
+scripts/make_presentation_assets.py
